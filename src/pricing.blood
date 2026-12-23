@@ -19,6 +19,13 @@ pub struct PriceEntry {
     pub key: str
     pub price: Price
     pub exact_only: bool = false
+    /// Lowercased/separator-folded `key`, filled once at load so lookups never
+    /// rebuild it per candidate.
+    pub norm: str = ""
+}
+
+fn price_entry(key: str, price: Price, exact_only: bool) -> PriceEntry {
+    PriceEntry { key: key.clone(), price, exact_only, norm: normalize(key) }
 }
 
 pub struct Pricing {
@@ -78,7 +85,7 @@ fn parse_litellm(text: str) -> Vec<PriceEntry> {
             cache_read_above: if value.get_view("cra") is .Some(c) { c.as_f64() } else if value.get_view("cache_read_input_token_cost_above_200k_tokens") is .Some(c) { c.as_f64() } else { .None },
             context_limit: if value.get_view("ctx") is .Some(c) { c.as_u64() } else if value.get_view("max_input_tokens") is .Some(c) { c.as_u64() } else { .None },
         }
-        out.push(PriceEntry { key: key.clone(), price: p })
+        out.push(price_entry(key, p, false))
     }
     out
 }
@@ -95,7 +102,7 @@ fn add_md_model(mut out: Vec<PriceEntry>, key: str, model: std.json.Value) {
     }
     let price = p
     price.context_limit = context
-    out.push(PriceEntry { key: key.clone(), price, exact_only: exact })
+    out.push(price_entry(key, price, exact))
 }
 
 fn count_nested_providers(doc: std.json.Value) -> u64 {
@@ -176,7 +183,7 @@ fn builtins() -> Vec<PriceEntry> {
     let out: Vec<PriceEntry> = []
     for i in 0..rows.len() {
         let row = rows[i]
-        out.push(PriceEntry { key: row.0.clone(), price: Price { input: row.1, output: row.2, cache_create: row.3, cache_read: row.4 } })
+        out.push(price_entry(row.0, Price { input: row.1, output: row.2, cache_create: row.3, cache_read: row.4 }, false))
     }
     out
 }
@@ -216,10 +223,10 @@ fn contains_key(value: str, key: str) -> bool {
     false
 }
 
-fn key_matches(candidate: str, model: str) -> bool {
-    contains_key(model, candidate) || contains_key(candidate, model) ||
-        contains_key(normalize(model), normalize(candidate)) ||
-        contains_key(normalize(candidate), normalize(model))
+fn key_matches(candidate: PriceEntry, model: str, norm_model: str) -> bool {
+    contains_key(model, candidate.key) || contains_key(candidate.key, model) ||
+        contains_key(norm_model, candidate.norm) ||
+        contains_key(candidate.norm, norm_model)
 }
 
 fn alias(model: str) -> Option<str> {
@@ -231,13 +238,12 @@ fn alias(model: str) -> Option<str> {
     }
 }
 
-fn find_in(entries: [PriceEntry], model: str, fuzzy: bool) -> Option<Price> {
+fn find_in(entries: [PriceEntry], model: str, norm_model: str, fuzzy: bool) -> Option<Price> {
     for e in entries {
         if e.key == model { return .Some(e.price) }
     }
-    let n = normalize(model)
     for e in entries {
-        if normalize(e.key) == n { return .Some(e.price) }
+        if e.norm == norm_model { return .Some(e.price) }
     }
     if alias(model) is .Some(real) {
         for e in entries {
@@ -249,7 +255,7 @@ fn find_in(entries: [PriceEntry], model: str, fuzzy: bool) -> Option<Price> {
     let best_len: u64 = 0
     for e in entries {
         if e.exact_only { continue }
-        if key_matches(e.key, model) && e.key.len >= best_len {
+        if key_matches(e, model, norm_model) && e.key.len >= best_len {
             best = .Some(e.price)
             best_len = e.key.len
         }
@@ -270,17 +276,18 @@ pub fn Pricing.load(offline: bool) -> Pricing needs { std.sys.Fs, std.sys.Env } 
         let b = bs[i]
         let exists = false
         for e in p.primary { if e.key == b.key { exists = true } }
-        if !exists { p.primary.push(PriceEntry { key: b.key.clone(), price: b.price, exact_only: false }) }
+        if !exists { p.primary.push(price_entry(b.key, b.price, false)) }
     }
     p
 }
 
 pub fn Pricing.find(p: Pricing, model: str) -> Option<Price> {
+    let norm_model = normalize(model)
     for table in [p.primary.view_of(), p.models_dev.view_of(), p.embedded.view_of()] {
-        if find_in(table, model, false) is .Some(price) { return .Some(price) }
+        if find_in(table, model, norm_model, false) is .Some(price) { return .Some(price) }
     }
     for table in [p.embedded.view_of(), p.models_dev.view_of(), p.primary.view_of()] {
-        if find_in(table, model, true) is .Some(price) { return .Some(price) }
+        if find_in(table, model, norm_model, true) is .Some(price) { return .Some(price) }
     }
     .None
 }
@@ -336,7 +343,7 @@ test "compressed LiteLLM keys are read per token" {
 }
 
 test "codex cached input is not billed twice" {
-    let p = Pricing { primary: [PriceEntry { key: "m", price: Price { input: 1e-6, output: 2e-6, cache_read: 1e-7 } }] }
+    let p = Pricing { primary: [price_entry("m", Price { input: 1e-6, output: 2e-6, cache_read: 1e-7 }, false)] }
     let e = UsageEntry {
         agent: "codex", timestamp_ms: 0, session_id: "", model: "m", provider: "",
         tokens: Tokens { input: 1000, output: 100, cache_read: 500 }, cost_usd: .None,
