@@ -298,6 +298,11 @@ pub fn Pricing.context_limit(p: Pricing, model: str) -> Option<u64> {
 
 pub fn Pricing.entry_cost(p: Pricing, e: UsageEntry) -> Option<f64> {
     let price = Pricing.find(p, e.model) ?? return .None
+    Pricing.cost_with(price, e)
+}
+
+/// Price for one usage entry at an already-resolved rate card.
+pub fn Pricing.cost_with(price: Price, e: UsageEntry) -> Option<f64> {
     let billable_input = if e.agent == "codex" {
         e.tokens.input.saturating_sub(e.tokens.cache_read + e.tokens.cache_creation)
     } else {
@@ -314,6 +319,36 @@ pub fn Pricing.entry_cost(p: Pricing, e: UsageEntry) -> Option<f64> {
         e.tokens.cache_creation.to_f64() * cc_rate +
         e.tokens.cache_read.to_f64() * cr_rate
     )
+}
+
+/// Per-report memo of model -> rate card. A report touches a handful of
+/// distinct model names, so resolving each once beats scanning the whole
+/// catalog for every entry.
+pub struct PriceCache {
+    pub names: Vec<str>
+    pub prices: Vec<Option<Price>>
+}
+
+pub fn PriceCache.from_entries(p: Pricing, entries: [UsageEntry]) -> PriceCache {
+    let names: Vec<str> = []
+    for e in entries {
+        if !names.contains(e.model) { names.push(e.model.clone()) }
+    }
+    let prices: Vec<Option<Price>> = []
+    for i in 0..names.len() { prices.push(Pricing.find(p, names[i])) }
+    PriceCache { names, prices }
+}
+
+pub fn PriceCache.cost(c: PriceCache, e: UsageEntry) -> Option<f64> {
+    for i in 0..c.names.len() {
+        if c.names[i] == e.model {
+            match c.prices[i] {
+                .Some(price) => return Pricing.cost_with(price, e)
+                .None => return .None
+            }
+        }
+    }
+    .None
 }
 
 pub fn Pricing.bucket_cost(p: Pricing, model: str, tokens: Tokens) -> Option<f64> {
