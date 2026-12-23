@@ -19,11 +19,54 @@ pub struct SqlTable {
     pub cols: Vec<str>
 }
 
-pub struct SqlDb {
-    pub bytes: Vec<u8>
+/// A SQLite image read page-by-page through `pread`, with committed WAL
+/// frames overlaid from memory. Only the pages a query touches are read.
+linear struct SqlDb {
+    fd: std.os.Fd
+    pub file_len: u64
     pub page_size: u64
     pub usable: u64
     pub tables: Vec<SqlTable>
+    wal: Vec<u8>
+    wal_index: Map<u64, u64>
+}
+
+pub fn SqlDb.close(move db: SqlDb) needs { std.sys.Fs } {
+    let SqlDb { fd, .. } = db
+    try { std.sys.Fs.close(move fd)? } catch { _ => () }
+}
+
+priv fn read_file_at(fd: std.os.Fd, at: u64, len: u64) -> Vec<u8> needs { std.sys.Fs } {
+    let buf = std.bytes.Bytes.new()
+    while buf.len() < len {
+        let got = try { std.sys.Fs.read_at(fd, at + buf.len(), len - buf.len(), mut buf)? } catch { _ => break }
+        if got == 0 { break }
+    }
+    buf.into_vec()
+}
+
+/// Raw bytes of one database page: a committed WAL frame when present, else
+/// the main file. Missing tail bytes stay zeroed.
+priv fn page_data(db: SqlDb, pg: u64) -> Vec<u8> needs { std.sys.Fs } {
+    if db.page_size == 0 || pg == 0 { return [] }
+    match db.wal_index.lookup(pg) {
+        .Some(off) => {
+            let out = Vec.zeroed_u8(db.page_size)
+            if off + db.page_size <= db.wal.len() {
+                out.copy_from_slice(0, db.wal.view_of(), off, db.page_size)
+            }
+            return out
+        }
+        .None => {}
+    }
+    let at = (pg - 1) * db.page_size
+    if at >= db.file_len { return Vec.zeroed_u8(db.page_size) }
+    let want = std.num.min<u64>(db.page_size, db.file_len - at)
+    let got = read_file_at(db.fd, at, want)
+    if got.len() >= db.page_size { return got }
+    let out = Vec.zeroed_u8(db.page_size)
+    if got.len() > 0 { out.copy_from_slice(0, got.view_of(), 0, got.len()) }
+    out
 }
 
 priv fn u16_be(b: [u8], at: u64) -> u16 {
@@ -150,64 +193,63 @@ priv fn max_local(db: SqlDb) -> u64 { db.usable - 35 }
 
 priv fn min_local(db: SqlDb) -> u64 { ((db.usable - 12) * 32 / 255) - 23 }
 
-/// Reads a table-leaf payload at `start`, following overflow pages when the
-/// payload exceeds the local quota.
-priv fn read_cell(db: SqlDb, b: [u8], cell: u64) -> SqlRow {
-    let (total, after_total) = varint(b, cell)
-    let (_rowid, start) = varint(b, after_total)
+/// Reads a table-leaf payload at `start` inside `page`, following overflow
+/// pages through the pager when the payload exceeds the local quota.
+priv fn read_cell(db: SqlDb, page: [u8], cell: u64) -> SqlRow needs { std.sys.Fs } {
+    let (total, after_total) = varint(page, cell)
+    let (_rowid, start) = varint(page, after_total)
     if total <= max_local(db) {
-        if start + total > b.len() { return SqlRow { vals: [] } }
-        return decode_record(b[start..start + total])
+        if start + total > page.len() { return SqlRow { vals: [] } }
+        return decode_record(page[start..start + total])
     }
     let local_max = max_local(db)
     let surplus = min_local(db) + ((total - min_local(db)) % (db.usable - 4))
     let local = if surplus <= local_max { surplus } else { min_local(db) }
-    if start + local + 4 > b.len() { return SqlRow { vals: [] } }
+    if start + local + 4 > page.len() { return SqlRow { vals: [] } }
     let out = Vec.zeroed_u8(total)
-    out.copy_from_slice(0, b, start, local)
+    out.copy_from_slice(0, page, start, local)
     let done = local
-    let next = u32_be(b, start + local).to_u64()
+    let next = u32_be(page, start + local).to_u64()
     while done < total && next != 0 {
-        let base = (next - 1) * db.page_size
-        if base + db.usable > b.len() { break }
+        let ovf = page_data(db, next)
+        if ovf.len() < 4 { break }
         let take = std.num.min<u64>(total - done, db.usable - 4)
-        out.copy_from_slice(done, b, base + 4, take)
+        out.copy_from_slice(done, ovf.view_of(), 4, take)
         done += take
-        next = u32_be(b, base).to_u64()
+        next = u32_be(ovf.view_of(), 0).to_u64()
     }
-    let payload = if done == total { out } else { copy_bytes(out.view_of(), 0, done) }
-    decode_record(payload.view_of())
+    if done != total { return SqlRow { vals: [] } }
+    decode_record(out.view_of())
 }
 
 /// Walks the table B-tree rooted at `root`, calling `f` for each leaf row.
-pub fn SqlDb.scan(db: SqlDb, root: u64, f: (move SqlRow) -> ()) {
-    let b = db.bytes.view_of()
+pub fn SqlDb.scan(db: SqlDb, root: u64, f: (move SqlRow) -> ()) needs { std.sys.Fs } {
     let stack: Vec<u64> = []
     stack.push(root)
     while stack.len() > 0 {
         let pg = try { stack.pop()? } catch { _ => break }
         if pg == 0 { continue }
-        let base = (pg - 1) * db.page_size
-        let hdr = if pg == 1 { base + 100 } else { base }
-        if hdr + 8 > b.len() { continue }
-        let ptype = b[hdr]
-        let ncell = u16_be(b, hdr + 3).to_u64()
+        let page = page_data(db, pg)
+        let hdr: u64 = if pg == 1 { 100 } else { 0 }
+        if hdr + 8 > page.len() { continue }
+        let ptype = page[hdr]
+        let ncell = u16_be(page.view_of(), hdr + 3).to_u64()
         if ptype == 0x0d {
             let pts = hdr + 8
             for i in 0..ncell {
-                let ptr = u16_be(b, pts + i * 2).to_u64()
-                let cell = base + ptr
-                if cell >= b.len() { continue }
-                f(read_cell(db, b, cell))
+                let ptr = u16_be(page.view_of(), pts + i * 2).to_u64()
+                if ptr >= page.len() { continue }
+                f(read_cell(db, page.view_of(), ptr))
             }
         } else if ptype == 0x05 {
             let pts = hdr + 12
             let children: Vec<u64> = []
             for i in 0..ncell {
-                let ptr = u16_be(b, pts + i * 2).to_u64()
-                children.push(u32_be(b, base + ptr).to_u64())
+                let ptr = u16_be(page.view_of(), pts + i * 2).to_u64()
+                if ptr >= page.len() { continue }
+                children.push(u32_be(page.view_of(), ptr).to_u64())
             }
-            stack.push(u32_be(b, hdr + 8).to_u64())
+            stack.push(u32_be(page.view_of(), hdr + 8).to_u64())
             let i = children.len()
             while i > 0 {
                 i -= 1
@@ -218,7 +260,7 @@ pub fn SqlDb.scan(db: SqlDb, root: u64, f: (move SqlRow) -> ()) {
 }
 
 /// Collects every row of a table.
-pub fn SqlDb.rows(db: SqlDb, t: SqlTable) -> Vec<SqlRow> {
+pub fn SqlDb.rows(db: SqlDb, t: SqlTable) -> Vec<SqlRow> needs { std.sys.Fs } {
     let out: Vec<SqlRow> = []
     db.scan(t.root, { move row => out.push(row) })
     out
@@ -377,62 +419,70 @@ priv fn unquote(s: str) -> str {
     s.clone()
 }
 
-/// Applies committed WAL frames over the database image. Frames whose salt
-/// differs from the WAL header belong to an older generation and are ignored.
-priv fn apply_wal(mut bytes: Vec<u8>, wal: [u8], page_size: u64) {
-    if wal.len() < 32 || page_size == 0 { return }
-    let magic = u32_be(wal, 0)
-    if magic != 0x377f0682 && magic != 0x377f0683 { return }
-    let wal_ps = u32_be(wal, 8).to_u64()
-    if wal_ps != page_size { return }
-    let salt1 = u32_be(wal, 16)
-    let salt2 = u32_be(wal, 20)
+/// Reads the WAL and returns (bytes, page -> offset) for committed frames.
+/// Frames whose salt differs from the WAL header belong to an older generation.
+priv fn load_wal(path: str, page_size: u64) -> (Vec<u8>, Map<u64, u64>) needs { std.sys.Fs } {
+    let empty_index: Map<u64, u64> = Map.new<u64, u64>()
+    let wal = try { std.sys.Fs.read(path)? } catch { _ => return ([], empty_index) }
+    if wal.len() < 32 || page_size == 0 { return ([], empty_index) }
+    let magic = u32_be(wal.view_of(), 0)
+    if magic != 0x377f0682 && magic != 0x377f0683 { return ([], empty_index) }
+    if u32_be(wal.view_of(), 8).to_u64() != page_size { return ([], empty_index) }
+    let salt1 = u32_be(wal.view_of(), 16)
+    let salt2 = u32_be(wal.view_of(), 20)
     let frame_len = 24 + page_size
+    let index: Map<u64, u64> = Map.new<u64, u64>()
+    let pending: Vec<(u64, u64)> = []
     let off: u64 = 32
-    let committed_pages: u64 = 0
     while off + frame_len <= wal.len() {
-        let pg = u32_be(wal, off).to_u64()
-        let db_size = u32_be(wal, off + 4).to_u64()
-        if u32_be(wal, off + 8) != salt1 || u32_be(wal, off + 12) != salt2 { break }
-        if pg > 0 {
-            let target = (pg - 1) * page_size
-            if target + page_size > bytes.len() {
-                bytes.resize_u8(target + page_size, 0)
+        let pg = u32_be(wal.view_of(), off).to_u64()
+        let db_size = u32_be(wal.view_of(), off + 4).to_u64()
+        if u32_be(wal.view_of(), off + 8) != salt1 || u32_be(wal.view_of(), off + 12) != salt2 { break }
+        if pg > 0 { pending.push((pg, off + 24)) }
+        if db_size > 0 {
+            for i in 0..pending.len() {
+                index.insert(pending[i].0, pending[i].1)
             }
-            bytes.copy_from_slice(target, wal, off + 24, page_size)
+            pending.clear()
         }
-        if db_size > 0 { committed_pages = db_size }
         off += frame_len
     }
-    if committed_pages > 0 {
-        let want = committed_pages * page_size
-        if want < bytes.len() { bytes.resize_u8(want, 0) }
-    }
+    (wal, index)
 }
 
-/// Opens a SQLite database image (with its WAL applied) and reads its schema.
+/// Opens a SQLite database (page-addressed) and reads its schema.
 pub fn SqlDb.open(path: str) -> Option<SqlDb> needs { std.sys.Fs, std.sys.Env } {
-    let bytes = try { std.sys.Fs.read(path)? } catch { _ => return .None }
-    if bytes.len() < 100 { return .None }
-    let magic = bytes.view_range(0, 16)
+    let fd = try { std.sys.Fs.open(path, .Read)? } catch { _ => return .None }
+    let st = try { std.sys.Fs.stat(path)? } catch { _ => std.sys.Stat { kind: std.sys.FileKind.File, len: 0, modified: std.time.Timestamp { ns: 0 }, inode: 0 } }
+    let file_len = st.len
+    if file_len < 100 {
+        try { std.sys.Fs.close(move fd)? } catch { _ => () }
+        return .None
+    }
+    let head = read_file_at(fd, 0, 100)
     let expect: [u8] = [83, 81, 76, 105, 116, 101, 32, 102, 111, 114, 109, 97, 116, 32, 51, 0]
-    for i in 0..16 {
-        if magic[i] != expect[i] { return .None }
+    let ok_magic = head.len() >= 16 && head[0] == expect[0] && head[1] == expect[1] && head[2] == expect[2] && head[3] == expect[3] &&
+        head[4] == expect[4] && head[5] == expect[5] && head[6] == expect[6] && head[7] == expect[7] &&
+        head[8] == expect[8] && head[9] == expect[9] && head[10] == expect[10] && head[11] == expect[11] &&
+        head[12] == expect[12] && head[13] == expect[13] && head[14] == expect[14]
+    if !ok_magic {
+        try { std.sys.Fs.close(move fd)? } catch { _ => () }
+        return .None
     }
-    let raw_ps = u16_be(bytes.view_of(), 16).to_u64()
+    let raw_ps = u16_be(head.view_of(), 16).to_u64()
     let page_size = if raw_ps == 1 { 65536 } else { raw_ps }
-    if page_size < 512 || page_size > 65536 { return .None }
-    let reserved = bytes[20].to_u64()
-    if reserved >= page_size { return .None }
-    let usable = page_size - reserved
-    let wal_path = "${path}-wal"
-    let has_wal = try { std.sys.Fs.exists(wal_path)? } catch { _ => false }
-    if has_wal {
-        let wal = try { std.sys.Fs.read(wal_path)? } catch { _ => [] }
-        apply_wal(mut bytes, wal.view_of(), page_size)
+    if page_size < 512 || page_size > 65536 {
+        try { std.sys.Fs.close(move fd)? } catch { _ => () }
+        return .None
     }
-    let db = SqlDb { bytes, page_size, usable, tables: [] }
-    // sqlite_schema lives at page 1; its fifth column is the CREATE statement.
+    let reserved = head[20].to_u64()
+    if reserved >= page_size {
+        try { std.sys.Fs.close(move fd)? } catch { _ => () }
+        return .None
+    }
+    let usable = page_size - reserved
+    let (wal, wal_index) = load_wal("${path}-wal", page_size)
+    let db = SqlDb { fd, file_len, page_size, usable, tables: [], wal, wal_index }
     let tables: Vec<SqlTable> = []
     db.scan(1, { move row =>
         let kind = row.str(0)

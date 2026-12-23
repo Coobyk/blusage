@@ -95,6 +95,7 @@ fn opencode_provider(doc: std.json.Value) -> str {
 pub fn opencode_entries() -> Vec<UsageEntry> needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
     let out: Vec<UsageEntry> = []
     let .Some(db) = SqlDb.open(opencode_path()) else { return out }
+    defer SqlDb.close(move db)
     for tbl in ["message", "session_message"] {
         let .Some(t) = db.table(tbl) else { continue }
         let c_id = t.col("id")
@@ -146,6 +147,7 @@ fn kilo_path() -> str needs { std.sys.Env } {
 pub fn kilo_entries() -> Vec<UsageEntry> needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
     let out: Vec<UsageEntry> = []
     let .Some(db) = SqlDb.open(kilo_path()) else { return out }
+    defer SqlDb.close(move db)
     let .Some(t) = db.table("message") else { return out }
     let c_id = t.col("id")
     let c_session = t.col("session_id")
@@ -192,6 +194,7 @@ fn zcode_path() -> str needs { std.sys.Env } {
 pub fn zcode_entries() -> Vec<UsageEntry> needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
     let out: Vec<UsageEntry> = []
     let .Some(db) = SqlDb.open(zcode_path()) else { return out }
+    defer SqlDb.close(move db)
     let .Some(usage) = db.table("model_usage") else { return out }
     let dirs: Map<str, str> = Map.new<str, str>()
     if db.table("session") is .Some(sessions) {
@@ -250,6 +253,7 @@ fn devin_path() -> str needs { std.sys.Env } {
 pub fn devin_entries() -> Vec<UsageEntry> needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
     let out: Vec<UsageEntry> = []
     let .Some(db) = SqlDb.open(devin_path()) else { return out }
+    defer SqlDb.close(move db)
     let .Some(nodes) = db.table("message_nodes") else { return out }
     let models: Map<str, str> = Map.new<str, str>()
     let dirs: Map<str, str> = Map.new<str, str>()
@@ -350,6 +354,7 @@ fn collect_usage(v: std.json.Value, session: str, updated: str, mut out: Vec<Usa
 pub fn zed_entries() -> Vec<UsageEntry> needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
     let out: Vec<UsageEntry> = []
     let .Some(db) = SqlDb.open(zed_path()) else { return out }
+    defer SqlDb.close(move db)
     let .Some(t) = db.table("threads") else { return out }
     let c_id = t.col("id")
     let c_data = t.col("data")
@@ -371,6 +376,7 @@ fn cursor_path() -> str needs { std.sys.Env } {
 pub fn cursor_entries() -> Vec<UsageEntry> needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
     let out: Vec<UsageEntry> = []
     let .Some(db) = SqlDb.open(cursor_path()) else { return out }
+    defer SqlDb.close(move db)
     for t in db.tables {
         let lower = normalize(t.name)
         if !(lower.contains("usage") || lower.contains("token") || lower.contains("composer")) { continue }
