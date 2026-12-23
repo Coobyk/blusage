@@ -193,3 +193,10 @@ pub fn last_since_date(kind: ReportKind, n: u32, tz: time.TimeZone, sow: i64) ->
     }
     date_str(start)
 }
+
+/// Local calendar day index (days since the Unix epoch) for `ms` in `tz`.
+pub fn day_number(ms: i64, tz: time.TimeZone) -> i64 {
+    let secs = std.i64.div_floor(ms, 1000)
+    let info = tz.offset_at(secs)
+    std.i64.div_floor(ms + info.offset_secs.to_i64() * 1000, MILLIS_PER_DAY)
+}

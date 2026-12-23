@@ -217,18 +217,41 @@ pub fn period_rows(entries: Vec<UsageEntry>, kind: ReportKind, ctx: ReportCtx, p
     let keys: Vec<str> = []
     let accs: Vec<Acc> = []
     let prices = PriceCache.from_entries(pricing, entries.view_of())
+    let last_key: str = ""
+    let last_idx: u64 = 0
+    let last_day: i64 = -1
+    let last_date: str = ""
     for e in entries {
         if kind is .Session { continue }
-        let key = period_key(kind, e, ctx)
-        let idx = match find_index(keys.view_of(), key) { .Some(i) => i, .None => { keys.push(key.clone()); accs.push(Acc {}); keys.len() - 1 } }
-        let calc = prices.cost(e.clone())
+        let key = if kind is .Daily {
+            let d = day_number(e.timestamp_ms, ctx.tz)
+            if d == last_day {
+                last_date.clone()
+            } else {
+                let k = date_key(e.timestamp_ms, ctx.tz)
+                last_day = d
+                last_date = k.clone()
+                k
+            }
+        } else {
+            period_key(kind, e, ctx)
+        }
+        let idx = if last_key.len > 0 && key == last_key {
+            last_idx
+        } else {
+            let found = match find_index(keys.view_of(), key) { .Some(i) => i, .None => { keys.push(key.clone()); accs.push(Acc {}); keys.len() - 1 } }
+            last_key = key.clone()
+            last_idx = found
+            found
+        }
+        let calc = prices.cost(e)
         accs[idx].add(e, calc, ctx.merged)
     }
     let order: Vec<u64> = []
     for i in 0..keys.len() { order.push(i) }
     order.sort_by { a, b => keys[a].cmp(keys[b]) }
     let rows: Vec<Row> = []
-    for i in order { rows.push(row_of(ctx, keys[i].clone(), accs[i].clone())) }
+    for i in order { rows.push(row_of(ctx, keys[i], accs[i])) }
     rows
 }
 
@@ -240,12 +263,12 @@ pub fn session_rows(entries: Vec<UsageEntry>, ctx: ReportCtx, pricing: Pricing) 
     for e in entries {
         let key = "${e.agent}|${e.session_id}"
         let idx = match find_index(keys.view_of(), key) { .Some(i) => i, .None => { keys.push(key.clone()); agent_names.push(e.agent.clone()); accs.push(Acc {}); keys.len() - 1 } }
-        let calc = prices.cost(e.clone())
+        let calc = prices.cost(e)
         accs[idx].add(e, calc, ctx.merged)
     }
     let rows: Vec<Row> = []
     for i in 0..keys.len() {
-        let r = row_of(ctx, strip_agent_prefix(keys[i]), accs[i].clone())
+        let r = row_of(ctx, strip_agent_prefix(keys[i]), accs[i])
         if ctx.merged {
             r.agent = .Some(agent_names[i].clone())
             r.agent_breakdowns = []
@@ -292,7 +315,7 @@ pub fn billing_blocks(entries: Vec<UsageEntry>, hours: f64, now: i64, pricing: P
             out.push(Block { start_ms: start, end_ms: start + span, acc: Acc {}, is_active: now < start + span })
         }
         let at = out.len() - 1
-        let calc = prices.cost(e.clone())
+        let calc = prices.cost(e)
         out[at].acc.add(e, calc, false)
     }
     out

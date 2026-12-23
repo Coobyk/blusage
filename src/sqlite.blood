@@ -93,27 +93,23 @@ priv fn jc_str(c: std.json.Cursor, key: str) -> Option<str> {
     .Some(v)
 }
 
-fn opencode_model_from(cur: std.json.Cursor) -> str {
+fn opencode_model_provider(cur: std.json.Cursor) -> (str, str) {
+    let model = ""
+    let provider = ""
     if jc_child(cur, "model") is .Some(m) {
         if jc_kind(m) is .Object {
-            if jc_str(m, "id") is .Some(s) { if s.len() > 0 { return s } }
-            if jc_str(m, "modelID") is .Some(s) { if s.len() > 0 { return s } }
+            if jc_str(m, "id") is .Some(s) { if s.len() > 0 { model = s } }
+            if model.len == 0 { if jc_str(m, "modelID") is .Some(s) { model = s } }
+            if jc_str(m, "providerID") is .Some(s) { provider = s }
+            if provider.len == 0 { if jc_str(m, "provider") is .Some(s) { provider = s } }
         } else if jc_kind(m) is .Str {
             let s = try { m.as_str()? } catch { _ => "" }
-            if s.len() > 0 { return s }
+            if s.len() > 0 { model = s }
         }
     }
-    jc_str(cur, "modelID") ?? ""
-}
-
-fn opencode_provider_from(cur: std.json.Cursor) -> str {
-    if jc_child(cur, "model") is .Some(m) {
-        if jc_kind(m) is .Object {
-            if jc_str(m, "providerID") is .Some(s) { if s.len() > 0 { return s } }
-            if jc_str(m, "provider") is .Some(s) { if s.len() > 0 { return s } }
-        }
-    }
-    jc_str(cur, "providerID") ?? ""
+    if model.len == 0 { model = jc_str(cur, "modelID") ?? "" }
+    if provider.len == 0 { provider = jc_str(cur, "providerID") ?? "" }
+    (model, provider)
 }
 
 pub fn opencode_entries() -> Vec<UsageEntry> needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
@@ -144,8 +140,7 @@ pub fn opencode_entries() -> Vec<UsageEntry> needs { std.sys.Fs, std.sys.Env, st
             let bytes = std.bytes.of_str(raw)
             let cur = std.json.Cursor.new(bytes.view_of())
             let .Some(tok) = jc_child(cur, "tokens") else { return }
-            let model = opencode_model_from(cur)
-            let provider = opencode_provider_from(cur)
+            let (model, provider) = opencode_model_provider(cur)
             if model.len == 0 || provider.len == 0 { return }
             let cache = jc_child(tok, "cache")
             let tokens = Tokens {
