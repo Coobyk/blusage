@@ -263,7 +263,7 @@ fn find_in(entries: [PriceEntry], model: str, norm_model: str, fuzzy: bool) -> O
     best
 }
 
-const PRICING_CACHE_VERSION: u64 = 1
+const PRICING_CACHE_VERSION: u64 = 2
 
 fn pricing_cache_path() -> str needs { std.sys.Env } {
     std.path.join(xdg_cache(), "pricing-cache.txt")
@@ -305,13 +305,14 @@ fn u64_opt(s: str) -> Option<u64> {
 }
 
 fn append_price_entry(mut out: str, e: PriceEntry) {
-    out.push("${e.key}\t${std.f64.to_bits(e.price.input)}\t${std.f64.to_bits(e.price.output)}\t${std.f64.to_bits(e.price.cache_create)}\t${std.f64.to_bits(e.price.cache_read)}\t${opt_f64_bits(e.price.input_above)}\t${opt_f64_bits(e.price.output_above)}\t${opt_f64_bits(e.price.cache_create_above)}\t${opt_f64_bits(e.price.cache_read_above)}\t${opt_u64_text(e.price.context_limit)}\t${if e.exact_only { "1" } else { "0" }}\n")
+    out.push("${e.key}\t${std.f64.to_bits(e.price.input)}\t${std.f64.to_bits(e.price.output)}\t${std.f64.to_bits(e.price.cache_create)}\t${std.f64.to_bits(e.price.cache_read)}\t${opt_f64_bits(e.price.input_above)}\t${opt_f64_bits(e.price.output_above)}\t${opt_f64_bits(e.price.cache_create_above)}\t${opt_f64_bits(e.price.cache_read_above)}\t${opt_u64_text(e.price.context_limit)}\t${if e.exact_only { "1" } else { "0" }}\t${e.norm}\n")
 }
 
 fn parse_price_entry(line: str) -> Option<PriceEntry> {
     let fields: Vec<str> = []
     for part in line.split("\t") { fields.push(part.clone()) }
     if fields.len() < 11 { return .None }
+    let norm = if fields.len() > 11 { fields[11].clone() } else { normalize(fields[0]) }
     let price = Price {
         input: bits_value(fields[1]),
         output: bits_value(fields[2]),
@@ -323,7 +324,7 @@ fn parse_price_entry(line: str) -> Option<PriceEntry> {
         cache_read_above: bits_opt(fields[8]),
         context_limit: u64_opt(fields[9]),
     }
-    .Some(PriceEntry { key: fields[0].clone(), price, exact_only: fields[10] == "1", norm: normalize(fields[0]) })
+    .Some(PriceEntry { key: fields[0].clone(), price, exact_only: fields[10] == "1", norm })
 }
 
 fn load_price_cache(mut p: Pricing, header: str) -> bool needs { std.sys.Fs, std.sys.Env } {
