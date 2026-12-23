@@ -1,68 +1,40 @@
 namespace rsusage
 
-fn db_str(row: bsqlite.OutRow, i: u64) -> str {
-    match row.vals.get_view(i) {
-        .Some(v) => v.as_str() ?? "",
-        .None => ""
+fn jget(v: std.json.Value, key: str) -> Option<std.json.Value> {
+    if v is .Object {
+        match v.get_view(key) {
+            .Some(x) => .Some(x.to_owned())
+            .None => .None
+        }
+    } else { .None }
+}
+
+fn jpath(v: std.json.Value, a: str, b: str) -> Option<std.json.Value> {
+    match jget(v, a) {
+        .Some(inner) => jget(inner, b)
+        .None => .None
     }
 }
 
-fn db_i64(row: bsqlite.OutRow, i: u64) -> i64 {
-    match row.vals.get_view(i) {
-        .Some(v) => match v {
-            .Int(n) => n
-            .Real(f) => f.to_i64()
-            _ => 0
-        }
+fn jnum_path(v: std.json.Value, a: str, b: str) -> u64 {
+    match jpath(v, a, b) {
+        .Some(x) => x.as_u64() ?? (x.as_f64() ?? 0.0).to_u64()
         .None => 0
     }
 }
 
-fn db_f64(row: bsqlite.OutRow, i: u64) -> Option<f64> {
-    match row.vals.get_view(i) {
-        .Some(v) => match v {
-            .Int(n) => .Some(n.to_f64())
-            .Real(f) => .Some(f)
-            _ => .None
-        }
+fn jstr_path(v: std.json.Value, a: str, b: str) -> Option<str> {
+    match jpath(v, a, b) {
+        .Some(x) => x.as_str()
         .None => .None
     }
 }
 
-fn db_opt_str(row: bsqlite.OutRow, i: u64) -> Option<str> {
-    match row.vals.get_view(i) {
-        .Some(v) => v.as_str(),
+fn jfnum_path(v: std.json.Value, a: str, b: str) -> Option<f64> {
+    match jpath(v, a, b) {
+        .Some(x) => x.as_f64()
         .None => .None
     }
-}
-
-fn db_bytes(row: bsqlite.OutRow, i: u64) -> Option<Vec<u8>> {
-    match row.vals.get_view(i) {
-        .Some(v) => match v {
-            .Blob(b) => .Some(b.clone())
-            .Text(b) => .Some(b.clone())
-            _ => .None
-        }
-        .None => .None
-    }
-}
-
-/// Copy a live SQLite database (and its WAL) so bsqlite never fights the live
-/// writer's lock. The copy is left for the OS temp cleaner.
-fn snapshot_db(path: str) -> Option<str> needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
-    let exists = try { std.sys.Fs.exists(path)? } catch { _ => return .None }
-    if !exists { return .None }
-    let dir = std.path.join(std.sys.temp_dir(), "rsusage-db-${now_ms()}-${basename(path)}")
-    try { std.sys.Fs.make_dir_all(dir)? } catch { _ => return .None }
-    let dest = std.path.join(dir, basename(path))
-    let copied = try { std.sys.Fs.copy_file(path, dest)? } catch { _ => return .None }
-    let _ = copied
-    let wal = "${path}-wal"
-    let has_wal = try { std.sys.Fs.exists(wal)? } catch { _ => false }
-    if has_wal {
-        let _: u64 = try { std.sys.Fs.copy_file(wal, "${dest}-wal")? } catch { _ => 0 }
-    }
-    .Some(dest)
 }
 
 fn fold_total(mut t: Tokens, total: u64) {
@@ -76,11 +48,6 @@ fn parse_json_data(text: str) -> Option<std.json.Value> {
     .Some(v)
 }
 
-fn at_opt(v: std.json.Value, i: u64) -> Option<std.json.Value> {
-    let x = try { v.at(i)? } catch { _ => return .None }
-    .Some(x)
-}
-
 fn pick_col(names: [str], keys: Vec<str>) -> Option<u64> {
     for k in keys {
         for i in 0..names.len() { if normalize(names[i]) == k { return .Some(i) } }
@@ -92,47 +59,82 @@ fn opencode_path() -> str needs { std.sys.Env } {
     std.path.join(xdg_data(), "opencode/opencode.db")
 }
 
-fn opencode_from_row(row: bsqlite.OutRow, agent: str) -> Option<UsageEntry> {
-    let model = db_str(row, 9)
-    let provider = db_str(row, 10)
-    if model.len == 0 || provider.len == 0 { return .None }
-    let tokens = Tokens {
-        input: std.num.max<i64>(db_i64(row, 3), 0).to_u64(),
-        output: std.num.max<i64>(db_i64(row, 4), 0).to_u64(),
-        reasoning: std.num.max<i64>(db_i64(row, 5), 0).to_u64(),
-        cache_read: std.num.max<i64>(db_i64(row, 6), 0).to_u64(),
-        cache_creation: std.num.max<i64>(db_i64(row, 7), 0).to_u64(),
+fn tok_num(tok: std.json.Value, key: str) -> u64 {
+    match jget(tok, key) {
+        .Some(x) => x.as_u64() ?? (x.as_f64() ?? 0.0).to_u64()
+        .None => 0
     }
-    fold_total(mut tokens, std.num.max<i64>(db_i64(row, 8), 0).to_u64())
-    if tokens.is_zero() { return .None }
-    .Some(UsageEntry {
-        agent: agent.clone(),
-        timestamp_ms: std.num.max<i64>(db_i64(row, 2), 0),
-        session_id: db_str(row, 1),
-        model,
-        provider,
-        tokens,
-        cost_usd: db_f64(row, 11),
-        dedup_key: db_str(row, 0),
-        total_override: .None,
-        is_fallback: false,
-        project: agent.clone(),
-    })
+}
+
+fn opencode_model(doc: std.json.Value) -> str {
+    match jget(doc, "model") {
+        .Some(m) => {
+            if m is .Object {
+                if strv(m, "id") is .Some(s) { if s.len() > 0 { return s } }
+                if strv(m, "modelID") is .Some(s) { if s.len() > 0 { return s } }
+            } else if m.as_str() is .Some(s) { if s.len() > 0 { return s } }
+        }
+        .None => {}
+    }
+    strv(doc, "modelID") ?? ""
+}
+
+fn opencode_provider(doc: std.json.Value) -> str {
+    match jget(doc, "model") {
+        .Some(m) => {
+            if m is .Object {
+                if strv(m, "providerID") is .Some(s) { if s.len() > 0 { return s } }
+                if strv(m, "provider") is .Some(s) { if s.len() > 0 { return s } }
+            }
+        }
+        .None => {}
+    }
+    strv(doc, "providerID") ?? ""
 }
 
 pub fn opencode_entries() -> Vec<UsageEntry> needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
     let out: Vec<UsageEntry> = []
-    let .Some(path) = snapshot_db(opencode_path()) else { return out }
-    let db = try { bsqlite.Database.open(path)? } catch { _ => return out }
-    defer bsqlite.Database.close(move db)
-    let common = "COALESCE(json_extract(data, '$.time.created'), time_created), json_extract(data, '$.tokens.input'), json_extract(data, '$.tokens.output'), json_extract(data, '$.tokens.reasoning'), json_extract(data, '$.tokens.cache.read'), json_extract(data, '$.tokens.cache.write'), json_extract(data, '$.tokens.total'), COALESCE(json_extract(data, '$.model.id'), json_extract(data, '$.model.modelID'), json_extract(data, '$.modelID')), COALESCE(json_extract(data, '$.model.providerID'), json_extract(data, '$.providerID')), json_extract(data, '$.cost') FROM"
-    let q2 = "SELECT id, session_id, ${common} session_message WHERE type = 'assistant' AND json_extract(data, '$.tokens') IS NOT NULL"
-    let q1 = "SELECT id, session_id, ${common} message WHERE json_extract(data, '$.tokens') IS NOT NULL"
-    for sql in [q1, q2] {
-        let rows = try { db.query(sql)? } catch { _ => continue }
-        for row in rows.rows {
-            if opencode_from_row(row, "opencode") is .Some(e) { out.push(e) }
-        }
+    let .Some(db) = SqlDb.open(opencode_path()) else { return out }
+    for tbl in ["message", "session_message"] {
+        let .Some(t) = db.table(tbl) else { continue }
+        let c_id = t.col("id")
+        let c_session = t.col("session_id")
+        let c_type = t.col("type")
+        let c_data = t.col("data")
+        let c_created = t.col("time_created")
+        db.scan(t.root, { move row =>
+            if c_type is .Some(ti) && row.str(ti) != "assistant" { return }
+            let .Some(di) = c_data else { return }
+            let raw = row.str(di)
+            if !raw.contains("\"tokens\"") { return }
+            let .Some(doc) = parse_json_data(raw) else { return }
+            let .Some(tok) = jget(doc, "tokens") else { return }
+            let model = opencode_model(doc)
+            let provider = opencode_provider(doc)
+            if model.len == 0 || provider.len == 0 { return }
+            let tokens = Tokens {
+                input: tok_num(tok, "input"),
+                output: tok_num(tok, "output"),
+                reasoning: tok_num(tok, "reasoning"),
+                cache_read: jnum_path(tok, "cache", "read"),
+                cache_creation: jnum_path(tok, "cache", "write"),
+            }
+            fold_total(mut tokens, tok_num(tok, "total"))
+            if tokens.is_zero() { return }
+            let created = match jpath(doc, "time", "created") {
+                .Some(x) => x.as_i64() ?? 0
+                .None => match c_created { .Some(ci) => row.i64(ci), .None => 0 }
+            }
+            out.push(UsageEntry {
+                agent: "opencode",
+                timestamp_ms: std.num.max<i64>(created, 0),
+                session_id: if c_session is .Some(si) { row.str(si) } else { "" },
+                model, provider, tokens,
+                cost_usd: fnum(doc, "cost"),
+                dedup_key: if c_id is .Some(ii) { row.str(ii) } else { "" },
+                total_override: .None, is_fallback: false, project: "opencode",
+            })
+        })
     }
     out
 }
@@ -143,33 +145,43 @@ fn kilo_path() -> str needs { std.sys.Env } {
 
 pub fn kilo_entries() -> Vec<UsageEntry> needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
     let out: Vec<UsageEntry> = []
-    let .Some(path) = snapshot_db(kilo_path()) else { return out }
-    let db = try { bsqlite.Database.open(path)? } catch { _ => return out }
-    defer bsqlite.Database.close(move db)
-    let sql = "SELECT id, session_id, json_extract(data, '$.time.created'), json_extract(data, '$.tokens.input'), json_extract(data, '$.tokens.output'), json_extract(data, '$.tokens.reasoning'), json_extract(data, '$.tokens.cache.read'), json_extract(data, '$.tokens.cache.write'), json_extract(data, '$.tokens.total'), json_extract(data, '$.modelID'), json_extract(data, '$.providerID'), json_extract(data, '$.cost'), json_extract(data, '$.sessionID'), json_extract(data, '$.id') FROM message WHERE json_extract(data, '$.tokens') IS NOT NULL AND json_extract(data, '$.modelID') IS NOT NULL AND json_extract(data, '$.modelID') != ''"
-    let rows = try { db.query(sql)? } catch { _ => return out }
-    for row in rows.rows {
-        let created = db_i64(row, 2)
-        if created <= 0 { continue }
+    let .Some(db) = SqlDb.open(kilo_path()) else { return out }
+    let .Some(t) = db.table("message") else { return out }
+    let c_id = t.col("id")
+    let c_session = t.col("session_id")
+    let c_data = t.col("data")
+    db.scan(t.root, { move row =>
+        let .Some(di) = c_data else { return }
+        let raw = row.str(di)
+        if !raw.contains("\"tokens\"") { return }
+        let .Some(doc) = parse_json_data(raw) else { return }
+        let .Some(tok) = jget(doc, "tokens") else { return }
+        let model = strv(doc, "modelID") ?? ""
+        if model.len == 0 { return }
+        let created = match jpath(doc, "time", "created") {
+            .Some(x) => x.as_i64() ?? 0
+            .None => 0
+        }
+        if created <= 0 { return }
         let ts = if created < 1_000_000_000_000 { created * 1000 } else { created }
         let tokens = Tokens {
-            input: std.num.max<i64>(db_i64(row, 3), 0).to_u64(),
-            output: std.num.max<i64>(db_i64(row, 4), 0).to_u64(),
-            reasoning: std.num.max<i64>(db_i64(row, 5), 0).to_u64(),
-            cache_read: std.num.max<i64>(db_i64(row, 6), 0).to_u64(),
-            cache_creation: std.num.max<i64>(db_i64(row, 7), 0).to_u64(),
+            input: tok_num(tok, "input"),
+            output: tok_num(tok, "output"),
+            reasoning: tok_num(tok, "reasoning"),
+            cache_read: jnum_path(tok, "cache", "read"),
+            cache_creation: jnum_path(tok, "cache", "write"),
         }
-        fold_total(mut tokens, std.num.max<i64>(db_i64(row, 8), 0).to_u64())
-        if tokens.is_zero() { continue }
-        let session = db_opt_str(row, 12) ?? db_str(row, 1)
-        let dedup = db_opt_str(row, 13) ?? db_str(row, 0)
+        fold_total(mut tokens, tok_num(tok, "total"))
+        if tokens.is_zero() { return }
+        let session = strv(doc, "sessionID") ?? if c_session is .Some(si) { row.str(si) } else { "" }
+        let dedup = strv(doc, "id") ?? if c_id is .Some(ii) { row.str(ii) } else { "" }
         out.push(UsageEntry {
             agent: "kilo", timestamp_ms: ts, session_id: session,
-            model: db_str(row, 9), provider: db_opt_str(row, 10) ?? "",
-            tokens, cost_usd: db_f64(row, 11), dedup_key: dedup,
+            model, provider: strv(doc, "providerID") ?? "",
+            tokens, cost_usd: fnum(doc, "cost"), dedup_key: dedup,
             total_override: .None, is_fallback: false, project: "kilo",
         })
-    }
+    })
     out
 }
 
@@ -179,34 +191,54 @@ fn zcode_path() -> str needs { std.sys.Env } {
 
 pub fn zcode_entries() -> Vec<UsageEntry> needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
     let out: Vec<UsageEntry> = []
-    let .Some(path) = snapshot_db(zcode_path()) else { return out }
-    let db = try { bsqlite.Database.open(path)? } catch { _ => return out }
-    defer bsqlite.Database.close(move db)
-    let rows = try { db.query("SELECT m.id, m.session_id, m.started_at, m.model_id, m.provider_id, m.input_tokens, m.output_tokens, m.cache_creation_input_tokens, m.cache_read_input_tokens, m.computed_total_tokens, s.directory FROM model_usage m LEFT JOIN session s ON s.id = m.session_id WHERE m.status = 'completed'")? } catch { _ => return out }
-    for row in rows.rows {
-        let id = db_str(row, 0)
-        let session = db_str(row, 1)
-        let started = db_i64(row, 2)
-        let model = db_str(row, 3)
-        if id.len == 0 || session.len == 0 || started <= 0 || model.len == 0 { continue }
-        let raw_input = std.num.max<i64>(db_i64(row, 5), 0).to_u64()
-        let cr = std.num.min<i64>(std.num.max<i64>(db_i64(row, 8), 0), raw_input.to_i64()).to_u64()
-        let cc = std.num.min<i64>(std.num.max<i64>(db_i64(row, 7), 0), (raw_input - cr).to_i64()).to_u64()
+    let .Some(db) = SqlDb.open(zcode_path()) else { return out }
+    let .Some(usage) = db.table("model_usage") else { return out }
+    let dirs: Map<str, str> = Map.new<str, str>()
+    if db.table("session") is .Some(sessions) {
+        let c_id = sessions.col("id")
+        let c_dir = sessions.col("directory")
+        db.scan(sessions.root, { move row =>
+            if c_id is .Some(ii) && c_dir is .Some(di) {
+                dirs.insert(row.str(ii), row.str(di))
+            }
+        })
+    }
+    let c_id = usage.col("id")
+    let c_session = usage.col("session_id")
+    let c_started = usage.col("started_at")
+    let c_model = usage.col("model_id")
+    let c_provider = usage.col("provider_id")
+    let c_input = usage.col("input_tokens")
+    let c_output = usage.col("output_tokens")
+    let c_cc = usage.col("cache_creation_input_tokens")
+    let c_cr = usage.col("cache_read_input_tokens")
+    let c_total = usage.col("computed_total_tokens")
+    let c_status = usage.col("status")
+    db.scan(usage.root, { move row =>
+        if c_status is .Some(si) && row.str(si) != "completed" { return }
+        let id = match c_id { .Some(i) => row.str(i), .None => "" }
+        let session = match c_session { .Some(i) => row.str(i), .None => "" }
+        let started = match c_started { .Some(i) => row.i64(i), .None => 0 }
+        let model = match c_model { .Some(i) => row.str(i), .None => "" }
+        if id.len == 0 || session.len == 0 || started <= 0 || model.len == 0 { return }
+        let raw_input = std.num.max<i64>(match c_input { .Some(i) => row.i64(i), .None => 0 }, 0).to_u64()
+        let cr = std.num.min<i64>(std.num.max<i64>(match c_cr { .Some(i) => row.i64(i), .None => 0 }, 0), raw_input.to_i64()).to_u64()
+        let cc = std.num.min<i64>(std.num.max<i64>(match c_cc { .Some(i) => row.i64(i), .None => 0 }, 0), (raw_input - cr).to_i64()).to_u64()
         let input = raw_input - cr - cc
-        let output = std.num.max<i64>(db_i64(row, 6), 0).to_u64()
-        let total = std.num.max<i64>(db_i64(row, 9), 0).to_u64()
+        let output = std.num.max<i64>(match c_output { .Some(i) => row.i64(i), .None => 0 }, 0).to_u64()
+        let total = std.num.max<i64>(match c_total { .Some(i) => row.i64(i), .None => 0 }, 0).to_u64()
         let extra: u64 = 0
         let missing = total.saturating_sub(input + output + cc + cr)
         if missing > 0 { if output == 0 { output = missing } else { extra = missing } }
         let tokens = Tokens { input, output, reasoning: extra, cache_creation: cc, cache_read: cr }
-        if tokens.is_zero() { continue }
+        if tokens.is_zero() { return }
         out.push(UsageEntry {
             agent: "zcode", timestamp_ms: started, session_id: session, model,
-            provider: db_opt_str(row, 4) ?? "", tokens, cost_usd: .None,
-            dedup_key: id, total_override: .None, is_fallback: false,
-            project: db_opt_str(row, 10) ?? "",
+            provider: match c_provider { .Some(i) => row.str(i), .None => "" },
+            tokens, cost_usd: .None, dedup_key: id, total_override: .None,
+            is_fallback: false, project: dirs.lookup_str(session) ?? "",
         })
-    }
+    })
     out
 }
 
@@ -217,40 +249,63 @@ fn devin_path() -> str needs { std.sys.Env } {
 
 pub fn devin_entries() -> Vec<UsageEntry> needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
     let out: Vec<UsageEntry> = []
-    let .Some(path) = snapshot_db(devin_path()) else { return out }
-    let db = try { bsqlite.Database.open(path)? } catch { _ => return out }
-    defer bsqlite.Database.close(move db)
-    let rows = try { db.query("SELECT n.row_id, n.session_id, n.created_at, json_extract(n.chat_message, '$.metadata.metrics', '$.metadata.request_id', '$.metadata.created_at', '$.metadata.cost'), s.model, s.working_directory FROM message_nodes n JOIN sessions s ON s.id = n.session_id WHERE instr(n.chat_message, '\"input_tokens\"') > 0")? } catch { _ => return out }
-    for row in rows.rows {
-        let raw = db_str(row, 3)
-        let .Some(doc) = parse_json_data(raw) else { continue }
-        let metrics = match at_opt(doc, 0) { .Some(m) => m, .None => continue }
-        if metrics.get_view("input_tokens") is .None { continue }
+    let .Some(db) = SqlDb.open(devin_path()) else { return out }
+    let .Some(nodes) = db.table("message_nodes") else { return out }
+    let models: Map<str, str> = Map.new<str, str>()
+    let dirs: Map<str, str> = Map.new<str, str>()
+    if db.table("sessions") is .Some(sessions) {
+        let s_id = sessions.col("id")
+        let s_model = sessions.col("model")
+        let s_dir = sessions.col("working_directory")
+        db.scan(sessions.root, { move row =>
+            if s_id is .Some(ii) {
+                let k = row.str(ii)
+                if s_model is .Some(mi) { models.insert(k.clone(), row.str(mi)) }
+                if s_dir is .Some(di) { dirs.insert(k, row.str(di)) }
+            }
+        })
+    }
+    let c_row = nodes.col("row_id")
+    let c_session = nodes.col("session_id")
+    let c_created = nodes.col("created_at")
+    let c_chat = nodes.col("chat_message")
+    db.scan(nodes.root, { move row =>
+        let .Some(ci) = c_chat else { return }
+        let raw = row.str(ci)
+        if !raw.contains("\"input_tokens\"") { return }
+        let .Some(chat) = parse_json_data(raw) else { return }
+        let .Some(meta) = jget(chat, "metadata") else { return }
+        let .Some(metrics) = jget(meta, "metrics") else { return }
+        if metrics.get_view("input_tokens") is .None { return }
         let tokens = Tokens {
             input: num(metrics, "input_tokens"), output: num(metrics, "output_tokens"),
             reasoning: 0, cache_creation: num(metrics, "cache_creation_tokens"),
             cache_read: num(metrics, "cache_read_tokens"),
         }
-        if tokens.total_no_reasoning() == 0 { continue }
-        let created_json = at_opt(doc, 2)
-        let ts = match created_json { .Some(v) => parse_ts(v) ?? 0, .None => 0 }
-        let ts = if ts > 0 { ts } else { epoch_to_ms(db_i64(row, 2)) }
-        let cost_v = at_opt(doc, 3)
-        let cost: Option<f64> = match cost_v {
+        if tokens.total_no_reasoning() == 0 { return }
+        let created_json = strv(meta, "created_at")
+        let session_id = match c_session { .Some(i) => row.str(i), .None => "" }
+        let ts = match created_json {
+            .Some(text) => parse_iso_ms(text) ?? 0
+            .None => 0
+        }
+        let ts = if ts > 0 { ts } else { epoch_to_ms(match c_created { .Some(i) => row.i64(i), .None => 0 }) }
+        let cost: Option<f64> = match jget(meta, "cost") {
             .Some(v) => if v.as_f64() is .Some(c) { .Some(c) }
                 else if v.get_view("costUSD") is .Some(c) { c.as_f64() }
                 else if v.get_view("cost") is .Some(c) { c.as_f64() }
                 else { .None }
             .None => .None
         }
-        let req = match at_opt(doc, 1) { .Some(v) => v.as_str() ?? "", .None => "" }
+        let req = strv(meta, "request_id") ?? ""
         out.push(UsageEntry {
-            agent: "devin", timestamp_ms: ts, session_id: db_str(row, 1),
-            model: db_opt_str(row, 4) ?? UNKNOWN_MODEL, provider: "", tokens,
-            cost_usd: cost, dedup_key: if req.len > 0 { req } else { "${db_i64(row, 0)}" },
-            total_override: .None, is_fallback: false, project: db_opt_str(row, 5) ?? "",
+            agent: "devin", timestamp_ms: ts, session_id: session_id.clone(),
+            model: models.lookup_str(session_id) ?? UNKNOWN_MODEL, provider: "", tokens,
+            cost_usd: cost,
+            dedup_key: if req.len > 0 { req } else { "${match c_row { .Some(i) => row.i64(i), .None => 0 }}" },
+            total_override: .None, is_fallback: false, project: dirs.lookup_str(session_id) ?? "",
         })
-    }
+    })
     out
 }
 
@@ -294,16 +349,18 @@ fn collect_usage(v: std.json.Value, session: str, updated: str, mut out: Vec<Usa
 
 pub fn zed_entries() -> Vec<UsageEntry> needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
     let out: Vec<UsageEntry> = []
-    let .Some(path) = snapshot_db(zed_path()) else { return out }
-    let db = try { bsqlite.Database.open(path)? } catch { _ => return out }
-    defer bsqlite.Database.close(move db)
-    let rows = try { db.query("SELECT id, data, updated_at FROM threads")? } catch { _ => return out }
-    for row in rows.rows {
-        let .Some(bytes) = db_bytes(row, 1) else { continue }
-        let text = try { std.text.from_utf8_slice(bytes.view_of())? } catch { _ => continue }
-        let .Some(v) = parse_json_data(text) else { continue }
-        collect_usage(v, db_str(row, 0), db_str(row, 2), mut out)
-    }
+    let .Some(db) = SqlDb.open(zed_path()) else { return out }
+    let .Some(t) = db.table("threads") else { return out }
+    let c_id = t.col("id")
+    let c_data = t.col("data")
+    let c_updated = t.col("updated_at")
+    db.scan(t.root, { move row =>
+        let .Some(di) = c_data else { return }
+        let .Some(text) = row.text(di) else { return }
+        let .Some(v) = parse_json_data(text) else { return }
+        collect_usage(v, if c_id is .Some(i) { row.str(i) } else { "" },
+            if c_updated is .Some(i) { row.str(i) } else { "" }, mut out)
+    })
     out
 }
 
@@ -313,17 +370,11 @@ fn cursor_path() -> str needs { std.sys.Env } {
 
 pub fn cursor_entries() -> Vec<UsageEntry> needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
     let out: Vec<UsageEntry> = []
-    let .Some(path) = snapshot_db(cursor_path()) else { return out }
-    let db = try { bsqlite.Database.open(path)? } catch { _ => return out }
-    defer bsqlite.Database.close(move db)
-    let tables = try { db.query("SELECT name FROM sqlite_schema WHERE type = 'table'")? } catch { _ => return out }
-    for trow in tables.rows {
-        let table = db_str(trow, 0)
-        let lower = normalize(table)
+    let .Some(db) = SqlDb.open(cursor_path()) else { return out }
+    for t in db.tables {
+        let lower = normalize(t.name)
         if !(lower.contains("usage") || lower.contains("token") || lower.contains("composer")) { continue }
-        let info = try { db.query("PRAGMA table_info(\"${table}\")")? } catch { _ => continue }
-        let names: Vec<str> = []
-        for r in info.rows { names.push(db_str(r, 1)) }
+        let names = t.cols
         let ci = pick_col(names.view_of(), ["input_tokens", "prompt_tokens"])
         let co = pick_col(names.view_of(), ["output_tokens", "completion_tokens"])
         if ci is .None && co is .None { continue }
@@ -333,26 +384,26 @@ pub fn cursor_entries() -> Vec<UsageEntry> needs { std.sys.Fs, std.sys.Env, std.
         let cid = pick_col(names.view_of(), ["id", "request_id", "message_id"])
         let ccr = pick_col(names.view_of(), ["cache_read_input_tokens", "cached_tokens"])
         let ccc = pick_col(names.view_of(), ["cache_creation_input_tokens"])
-        let rows = try { db.query("SELECT * FROM \"${table}\"")? } catch { _ => continue }
-        for row in rows.rows {
+        let table_name = t.name.clone()
+        db.scan(t.root, { move row =>
             let tokens = Tokens {
-                input: if ci is .Some(i) { std.num.max<i64>(db_i64(row, i), 0).to_u64() } else { 0 },
-                output: if co is .Some(i) { std.num.max<i64>(db_i64(row, i), 0).to_u64() } else { 0 },
+                input: if ci is .Some(i) { std.num.max<i64>(row.i64(i), 0).to_u64() } else { 0 },
+                output: if co is .Some(i) { std.num.max<i64>(row.i64(i), 0).to_u64() } else { 0 },
                 reasoning: 0,
-                cache_creation: if ccc is .Some(i) { std.num.max<i64>(db_i64(row, i), 0).to_u64() } else { 0 },
-                cache_read: if ccr is .Some(i) { std.num.max<i64>(db_i64(row, i), 0).to_u64() } else { 0 },
+                cache_creation: if ccc is .Some(i) { std.num.max<i64>(row.i64(i), 0).to_u64() } else { 0 },
+                cache_read: if ccr is .Some(i) { std.num.max<i64>(row.i64(i), 0).to_u64() } else { 0 },
             }
-            if tokens.is_zero() { continue }
-            let ts = if cts is .Some(i) { epoch_to_ms(db_i64(row, i)) } else { 0 }
+            if tokens.is_zero() { return }
+            let ts = if cts is .Some(i) { epoch_to_ms(row.i64(i)) } else { 0 }
             out.push(UsageEntry {
                 agent: "cursor", timestamp_ms: ts,
-                session_id: if csess is .Some(i) { db_str(row, i) } else { "" },
-                model: if cmodel is .Some(i) { db_str(row, i) } else { UNKNOWN_MODEL },
+                session_id: if csess is .Some(i) { row.str(i) } else { "" },
+                model: if cmodel is .Some(i) { row.str(i) } else { UNKNOWN_MODEL },
                 provider: "", tokens, cost_usd: .None,
-                dedup_key: if cid is .Some(i) { db_str(row, i) } else { "${table}:${out.len()}" },
+                dedup_key: if cid is .Some(i) { row.str(i) } else { "${table_name}:${out.len()}" },
                 total_override: .None, is_fallback: false, project: "",
             })
-        }
+        })
     }
     out
 }
