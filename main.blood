@@ -1,0 +1,21 @@
+namespace rsusage
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let words = std.os.args()
+        let inv = try { parse_invocation(words)? } catch { u => return cli.report(u) }
+        if inv.options.timezone is .Some(zone) {
+            if load_timezone(.Some(zone.clone())) is .None {
+                std.sys.Stdio.eprintln("Invalid value for --timezone '${zone}'. Expected an IANA timezone name such as UTC or America/New_York, or 'local' for the system timezone.")
+                std.sys.Stdio.eprintln("Run 'rsusage --help' for usage.")
+                return 2u8
+            }
+        }
+        try { run(inv)? } catch { std.sys.IoError { .. } => 1u8 }
+    }
+}
+
+test "date parsing" {
+    assert parse_iso_ms("2026-12-23T12:34:56.789Z") is .Some(_)
+    assert parse_bound("2026-12-23") is .Some(_)
+}

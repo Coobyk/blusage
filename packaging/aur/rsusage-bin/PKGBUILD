@@ -4,7 +4,7 @@
 pkgname=rsusage-bin
 pkgver=0.1.r0
 pkgrel=1
-pkgdesc="Blazing fast usage reports for coding agents - a Rust rewrite of ccusage (binary release)"
+pkgdesc="Usage reports for coding agents, written in Blood (binary release)"
 arch=('x86_64')
 url="https://github.com/Coobyk/rsusage"
 license=('MIT')

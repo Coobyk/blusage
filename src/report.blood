@@ -1,0 +1,344 @@
+namespace rsusage
+
+fn find_index(xs: [str], key: str) -> Option<u64> {
+    for i in 0..xs.len() { if xs[i] == key { return .Some(i) } }
+    .None
+}
+
+fn cmp_cost_desc(a: f64, b: f64) -> std.Ordering {
+    if a > b { .Less } else if a < b { .Greater } else { .Equal }
+}
+
+pub struct ReportCtx {
+    pub mode: CostMode
+    pub tz: time.TimeZone
+    pub merged: bool
+    pub no_cost: bool
+    pub sow: i64
+    pub order: SortOrder
+    pub order_explicit: bool
+    pub temporal_filter: bool
+    pub agent: str
+    pub by_agent: bool
+}
+
+pub fn ReportCtx.from_options(opts: ReportOptions, agent: Option<str>) -> ReportCtx needs { std.sys.Fs } {
+    let tz = load_timezone(opts.timezone) ?? time.TimeZone.utc()
+    let merged = agent is .None
+    let sow = if opts.start_of_week is .Some(w) { w.index() } else if agent == .Some("claude") { 0 } else { 1 }
+    ReportCtx {
+        mode: opts.mode,
+        tz,
+        merged,
+        no_cost: opts.no_cost,
+        sow,
+        order: opts.order ?? .Asc,
+        order_explicit: opts.order is .Some(_),
+        temporal_filter: opts.since is .Some(_) || opts.until is .Some(_),
+        agent: agent.clone() ?? "",
+        by_agent: opts.by_agent,
+    }
+}
+
+pub fn model_cost(ctx: ReportCtx, m: ModelAgg) -> (f64, bool) {
+    if m.folded_cost is .Some(f) {
+        let missing = match ctx.mode {
+            .Display => false
+            .Auto => m.any_missing_auto
+            .Calculate => m.any_missing_calc
+        }
+        return (f, missing)
+    }
+    let missing = match ctx.mode {
+        .Display => false
+        .Auto => m.any_missing_auto
+        .Calculate => m.any_missing_calc
+    }
+    let c = match ctx.mode {
+        .Display => m.display_cost
+        .Calculate => m.calc_cost
+        .Auto => m.auto_cost
+    }
+    (c, missing)
+}
+
+pub fn agent_cost(ctx: ReportCtx, a: AgentAcc) -> f64 {
+    if a.folded_cost is .Some(f) { return f }
+    match ctx.mode {
+        .Display => a.cost_display
+        .Calculate => a.cost_calc
+        .Auto => a.cost_auto
+    }
+}
+
+pub fn acc_cost(ctx: ReportCtx, a: Acc) -> f64 {
+    if a.folded_cost is .Some(f) { return f }
+    if ctx.merged && !a.agents.is_empty() {
+        let total: f64 = 0.0
+        for ag in a.agents { total += agent_cost(ctx, ag) }
+        return total
+    }
+    match ctx.mode {
+        .Display => a.cost_display
+        .Calculate => a.cost_calc
+        .Auto => a.cost_auto
+    }
+}
+
+fn model_row(ctx: ReportCtx, name: str, m: ModelAgg) -> ModelRow {
+    let (cost, missing) = model_cost(ctx, m)
+    ModelRow {
+        model_name: name.clone(),
+        input_tokens: m.display_input,
+        output_tokens: m.tokens.output,
+        cache_creation_tokens: m.tokens.cache_creation,
+        cache_read_tokens: m.tokens.cache_read,
+        cost,
+        reasoning_tokens: m.tokens.reasoning,
+        total_tokens: m.total_sum,
+        is_fallback: m.is_fallback,
+        missing_pricing: missing,
+    }
+}
+
+fn ordered_model_rows(ctx: ReportCtx, models: Vec<ModelAgg>, order: Vec<str>) -> Vec<ModelRow> {
+    let rows: Vec<ModelRow> = []
+    for name in order {
+        for m in models {
+            if m.name == name { rows.push(model_row(ctx, name.clone(), m)); break }
+        }
+    }
+    rows.sort_by { a, b => cmp_cost_desc(a.cost, b.cost) }
+    rows
+}
+
+pub fn row_of(ctx: ReportCtx, period: str, a: Acc) -> Row {
+    let breakdowns: Vec<ModelRow> = []
+    if ctx.merged {
+        let names: Vec<str> = []
+        for ag in a.agents {
+            for m in ag.models { if !names.contains(m.name) { names.push(m.name.clone()) } }
+        }
+        for name in names {
+            let combined = ModelAgg { name: name.clone() }
+            let cost: f64 = 0.0
+            let missing = false
+            for ag in a.agents {
+                for m in ag.models {
+                    if m.name == name {
+                        combined.tokens.add(m.tokens)
+                        combined.display_input += m.display_input
+                        combined.total_sum += m.total_sum
+                        combined.is_fallback = combined.is_fallback || m.is_fallback
+                        let (c, miss) = model_cost(ctx, m)
+                        cost += c
+                        missing = missing || miss
+                    }
+                }
+            }
+            let r = model_row(ctx, name.clone(), combined)
+            r.cost = cost
+            r.missing_pricing = missing
+            breakdowns.push(r)
+        }
+        breakdowns.sort_by { x, y => cmp_cost_desc(x.cost, y.cost) }
+    } else {
+        for r in ordered_model_rows(ctx, a.models.clone(), a.model_order.clone()) { breakdowns.push(r.clone()) }
+    }
+
+    let agents: Vec<AgentRow> = []
+    if ctx.merged {
+        for ag in a.agents {
+            let mr = ordered_model_rows(ctx, ag.models.clone(), ag.model_order.clone())
+            let used: Vec<str> = []
+            for m in ag.models { used.push(m.name.clone()) }
+            used.sort()
+            agents.push(AgentRow {
+                agent: ag.agent.clone(),
+                input_tokens: ag.display_input,
+                output_tokens: ag.tokens.output,
+                cache_creation_tokens: ag.tokens.cache_creation,
+                cache_read_tokens: ag.tokens.cache_read,
+                total_tokens: ag.total_sum,
+                total_cost: agent_cost(ctx, ag),
+                models_used: used,
+                model_breakdowns: mr,
+            })
+        }
+        agents.sort_by { x, y => x.agent.cmp(y.agent) }
+    }
+    let metadata_agents: Vec<str> = []
+    for ag in a.agents { metadata_agents.push(ag.agent.clone()) }
+
+    Row {
+        agent: if ctx.merged { .Some("all") } else { .None },
+        period: period.clone(),
+        input_tokens: a.display_input,
+        output_tokens: a.tokens.output,
+        cache_creation_tokens: a.tokens.cache_creation,
+        cache_read_tokens: a.tokens.cache_read,
+        total_tokens: a.total_sum,
+        total_cost: acc_cost(ctx, a),
+        reasoning_tokens: a.tokens.reasoning,
+        project: a.project.clone(),
+        models_used: a.model_order.clone(),
+        model_breakdowns: breakdowns,
+        metadata_agents,
+        agent_breakdowns: agents,
+    }
+}
+
+pub fn apply_filters(entries: Vec<UsageEntry>, opts: ReportOptions, ctx: ReportCtx, kind: ReportKind) -> Vec<UsageEntry> needs { std.sys.Clock } {
+    let out: Vec<UsageEntry> = []
+    let since = if opts.since is .Some(s) { if parse_bound(s) is .Some(d) { date_str(d) } else { "" } } else { "" }
+    let until = if opts.until is .Some(s) { if parse_bound(s) is .Some(d) { date_str(d) } else { "" } } else { "" }
+    let last = if opts.last is .Some(n) && n > 0 { last_since_date(kind, n, ctx.tz, ctx.sow) } else { "" }
+    for e in entries {
+        let day = date_key(e.timestamp_ms, ctx.tz)
+        if since.len > 0 && day < since { continue }
+        if until.len > 0 && day > until { continue }
+        if last.len > 0 && day < last { continue }
+        if opts.project is .Some(p) && !e.project.contains(p) { continue }
+        out.push(e.clone())
+    }
+    out
+}
+
+fn period_key(kind: ReportKind, e: UsageEntry, ctx: ReportCtx) -> str {
+    match kind {
+        .Daily | .Session => date_key(e.timestamp_ms, ctx.tz)
+        .Weekly => week_key(e.timestamp_ms, ctx.tz, ctx.sow)
+        .Monthly => month_key(e.timestamp_ms, ctx.tz)
+    }
+}
+
+pub fn period_rows(entries: Vec<UsageEntry>, kind: ReportKind, ctx: ReportCtx, pricing: Pricing) -> Vec<Row> {
+    let keys: Vec<str> = []
+    let accs: Vec<Acc> = []
+    for e in entries {
+        if kind is .Session { continue }
+        let key = period_key(kind, e, ctx)
+        let idx = match find_index(keys.view_of(), key) { .Some(i) => i, .None => { keys.push(key.clone()); accs.push(Acc {}); keys.len() - 1 } }
+        let calc = Pricing.entry_cost(pricing, e)
+        accs[idx].add(e, calc, ctx.merged)
+    }
+    let order: Vec<u64> = []
+    for i in 0..keys.len() { order.push(i) }
+    order.sort_by { a, b => keys[a].cmp(keys[b]) }
+    let rows: Vec<Row> = []
+    for i in order { rows.push(row_of(ctx, keys[i].clone(), accs[i].clone())) }
+    rows
+}
+
+pub fn session_rows(entries: Vec<UsageEntry>, ctx: ReportCtx, pricing: Pricing) -> Vec<Row> {
+    let keys: Vec<str> = []
+    let agent_names: Vec<str> = []
+    let accs: Vec<Acc> = []
+    for e in entries {
+        let key = "${e.agent}|${e.session_id}"
+        let idx = match find_index(keys.view_of(), key) { .Some(i) => i, .None => { keys.push(key.clone()); agent_names.push(e.agent.clone()); accs.push(Acc {}); keys.len() - 1 } }
+        let calc = Pricing.entry_cost(pricing, e)
+        accs[idx].add(e, calc, ctx.merged)
+    }
+    let rows: Vec<Row> = []
+    for i in 0..keys.len() {
+        let r = row_of(ctx, strip_agent_prefix(keys[i]), accs[i].clone())
+        if ctx.merged {
+            r.agent = .Some(agent_names[i].clone())
+            r.agent_breakdowns = []
+            if accs[i].last_activity_ms > 0 { r.last_activity = .Some(iso_ms(accs[i].last_activity_ms)) }
+        } else {
+            if ctx.agent != "opencode" && ctx.agent != "kilo" {
+                r.first_activity = .Some(iso_ms(accs[i].first_activity_ms))
+                r.last_activity = .Some(iso_ms(accs[i].last_activity_ms))
+            }
+        }
+        rows.push(r)
+    }
+    if ctx.merged {
+        let desc = !(ctx.order_explicit && ctx.order is .Asc)
+        rows.sort_by { a, b =>
+            let c = if desc { cmp_cost_desc(a.total_cost, b.total_cost) } else { cmp_cost_desc(b.total_cost, a.total_cost) }
+            c.then(a.period.cmp(b.period)).then(a.agent.cmp(b.agent))
+        }
+    } else if ctx.agent == "claude" {
+        rows.sort_by { a, b => cmp_cost_desc(a.total_cost, b.total_cost) }
+    } else if ctx.order is .Desc {
+        rows.sort_by { a, b => b.period.cmp(a.period) }
+    } else {
+        rows.sort_by { a, b => a.period.cmp(b.period) }
+    }
+    rows
+}
+
+fn strip_agent_prefix(key: str) -> str {
+    let i = try { key.find("|")? } catch { _ => return key.clone() }
+    key[i + 1..key.len].clone()
+}
+
+pub fn billing_blocks(entries: Vec<UsageEntry>, hours: f64, now: i64, pricing: Pricing) -> Vec<Block> {
+    let sorted = entries.clone()
+    sorted.sort_by { a, b => a.timestamp_ms.cmp(b.timestamp_ms) }
+    let span = (hours * 3_600_000.0).to_i64()
+    let out: Vec<Block> = []
+    for e in sorted {
+        let need_new = if out.len() == 0 { true } else { e.timestamp_ms >= out[out.len() - 1].end_ms }
+        if need_new {
+            let start = e.timestamp_ms - e.timestamp_ms % MILLIS_PER_HOUR
+            out.push(Block { start_ms: start, end_ms: start + span, acc: Acc {}, is_active: now < start + span })
+        }
+        let at = out.len() - 1
+        let calc = Pricing.entry_cost(pricing, e)
+        out[at].acc.add(e, calc, false)
+    }
+    out
+}
+
+pub fn block_row(b: Block, ctx: ReportCtx, token_limit: Option<str>, now: i64) -> BlockRow {
+    let cost = acc_cost(ctx, b.acc)
+    let span_min = std.num.max<f64>((b.acc.last_activity_ms - b.acc.first_activity_ms).to_f64() / 60_000.0, 1.0)
+    let tokens_per_min = b.acc.total_sum.to_f64() / span_min
+    let cost_per_hour = cost / (span_min / 60.0)
+    let remaining = std.num.max<f64>(((b.end_ms - now).to_f64() / 60_000.0).round(), 0.0)
+    let limit: Option<u64> = .None
+    let projected: Option<u64> = .None
+    let pct: f64 = 0.0
+    let ppct: f64 = 0.0
+    if token_limit is .Some(t) {
+        let parsed: Option<u64> = if t == "max" { Option.Some(b.acc.total_sum) } else {
+            let n = std.num.parse_u64(t.replace("_", "").replace(",", "")) ?? 0
+            if n == 0 { Option.None } else { Option.Some(n) }
+        }
+        if parsed is .Some(lim) {
+            let proj = (b.acc.total_sum.to_f64() + tokens_per_min * remaining).round().to_u64()
+            limit = .Some(lim)
+            projected = .Some(proj)
+            if lim > 0 { pct = b.acc.total_sum.to_f64() / lim.to_f64() * 100.0; ppct = proj.to_f64() / lim.to_f64() * 100.0 }
+        }
+    }
+    BlockRow {
+        actual_end_time: .Some(iso_ms(b.acc.last_activity_ms)),
+        burn_rate: if b.is_active { .Some(cost_per_hour) } else { .None },
+        tokens_per_minute: tokens_per_min,
+        cost_usd: cost,
+        end_time: iso_ms(b.end_ms),
+        entries: b.acc.entry_count,
+        id: iso_ms(b.start_ms),
+        is_active: b.is_active,
+        models: b.acc.model_order.clone(),
+        projection_cost: if b.is_active { .Some(((cost + cost_per_hour * remaining / 60.0) * 100.0).round() / 100.0) } else { .None },
+        projection_tokens: if b.is_active { .Some((b.acc.total_sum.to_f64() + tokens_per_min * remaining).round().to_u64()) } else { .None },
+        start_time: iso_ms(b.start_ms),
+        token_counts: BlockTokens {
+            input_tokens: b.acc.tokens.input,
+            output_tokens: b.acc.tokens.output,
+            cache_creation_input_tokens: b.acc.tokens.cache_creation,
+            cache_read_input_tokens: b.acc.tokens.cache_read,
+        },
+        total_tokens: b.acc.tokens.total_no_reasoning(),
+        limit,
+        projected_usage: projected,
+        percent_used: pct,
+        projected_percent: ppct,
+    }
+}

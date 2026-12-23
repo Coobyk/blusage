@@ -1,0 +1,104 @@
+namespace rsusage
+
+fn read_stdin() -> str needs { std.sys.Stdio } {
+    let b = try { std.sys.Stdio.read_all_bytes(1_048_576)? } catch { _ => return "" }
+    try { b.to_str()? } catch { _ => "" }
+}
+
+fn hook_str(v: std.json.Value, key: str) -> str {
+    if v.get_view(key) is .Some(x) { x.as_str() ?? "" } else { "" }
+}
+
+fn hook_num(v: std.json.Value, key: str) -> u64 {
+    if v.get_view(key) is .Some(x) { x.as_u64() ?? 0 } else { 0 }
+}
+
+fn hook_f64(v: std.json.Value, key: str) -> Option<f64> {
+    if v.get_view(key) is .Some(x) { x.as_f64() } else { .None }
+}
+
+fn context_from_transcript(path: str, model: str, pricing: Pricing) -> Option<(u64, u64)> needs { std.sys.Fs } {
+    let text = try { std.sys.Fs.read_text(path)? } catch { _ => return .None }
+    let lines = text.lines()
+    let i = lines.len()
+    while i > 0 {
+        i -= 1
+        let line = lines[i].trim()
+        if line.len == 0 { continue }
+        let v = try { std.json.Value.parse(line)? } catch { _ => continue }
+        if hook_str(v, "type") != "assistant" { continue }
+        let .Some(msg) = v.get_view("message") else { continue }
+        let .Some(usage) = msg.get_view("usage") else { continue }
+        let input = hook_num(usage, "input_tokens")
+        let cc = hook_num(usage, "cache_creation_input_tokens")
+        let cr = hook_num(usage, "cache_read_input_tokens")
+        let size = Pricing.context_limit(pricing, model) ?? 200_000
+        return .Some((input + cc + cr, size))
+    }
+    .None
+}
+
+fn entry_auto(e: UsageEntry, pricing: Pricing) -> f64 {
+    if e.agent == "opencode" {
+        if e.cost_usd is .Some(c) && c > 0.0 { return c }
+    } else if e.cost_usd is .Some(c) { return c }
+    Pricing.entry_cost(pricing, e) ?? 0.0
+}
+
+pub fn statusline_render(opts: ReportOptions) -> u8 needs { std.sys.Host } fails { std.sys.IoError } {
+    let text = read_stdin()
+    if text.trim().len == 0 {
+        return out("❌ No input provided\n")?
+    }
+    let hook = try { std.json.Value.parse(text.trim())? } catch { _ => return out("Invalid input format\n")? }
+    let session_id = hook_str(hook, "session_id")
+    let transcript = hook_str(hook, "transcript_path")
+    let model = if hook.get_view("model") is .Some(m) { hook_str(m, "display_name") } else { "" }
+    let model_id = if hook.get_view("model") is .Some(m) { hook_str(m, "id") } else { "" }
+    let pricing = Pricing.load(true)
+    let entries = entries_for("claude")
+    let now = now_ms()
+    let tz = load_timezone(opts.timezone) ?? time.TimeZone.utc()
+    let today = date_key(now, tz)
+
+    let session_cost: f64 = 0.0
+    let today_cost: f64 = 0.0
+    for e in entries.clone() {
+        if e.session_id == session_id { session_cost += entry_auto(e, pricing) }
+        if date_key(e.timestamp_ms, tz) == today { today_cost += entry_auto(e, pricing) }
+    }
+    let cc_cost: Option<f64> = if hook.get_view("cost") is .Some(c) { hook_f64(c, "total_cost_usd") } else { .None }
+    let session_display = if opts.cost_source == "ccusage" { money(session_cost) }
+        else if opts.cost_source == "cc" { if cc_cost is .Some(c) { money(c) } else { "N/A" } }
+        else if opts.cost_source == "both" { "(${if cc_cost is .Some(c) { money(c) } else { "N/A" }}) cc / ${money(session_cost)} ccusage" }
+        else if cc_cost is .Some(c) { money(c) } else { money(session_cost) }
+
+    let blocks = billing_blocks(entries, DEFAULT_SESSION_HOURS, now, pricing)
+    let block_cost: f64 = 0.0
+    let left: i64 = 0
+    for b in blocks {
+        if b.is_active {
+            let ctx = ReportCtx { mode: .Auto, tz: tz.clone(), merged: true, no_cost: false, sow: 1, order: .Asc, order_explicit: false, temporal_filter: false, agent: "all", by_agent: false }
+            block_cost = acc_cost(ctx, b.acc)
+            left = (b.end_ms - now) / 60_000
+        }
+    }
+    let left_text = if left > 60 { "${left / 60}h ${left % 60}m left" } else { "${left}m left" }
+
+    let context: Option<(u64, u64)> = if hook.get_view("context_window") is .Some(c) {
+        let used = hook_num(c, "total_input_tokens")
+        let size = hook_num(c, "context_window_size")
+        if size > 0 { .Some((used, size)) } else { context_from_transcript(transcript, model_id, pricing) }
+    } else {
+        context_from_transcript(transcript, model_id, pricing)
+    }
+
+    let line = "🤖 ${model} | 💰 ${session_display} session / ${money(today_cost)} today / ${money(block_cost)} block (${left_text})"
+    if context is .Some((used, size)) {
+        let pct = if size > 0 { used.to_f64() / size.to_f64() * 100.0 } else { 0.0 }
+        let icon = if pct >= opts.context_medium_threshold.to_f64() { "🔴" } else if pct >= opts.context_low_threshold.to_f64() { "🟡" } else { "🟢" }
+        out("${line} | ${icon} ${pct.round().to_u64()}% context\n")?
+    } else {
+        out("${line}\n")?
+    }
+}

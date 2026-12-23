@@ -1,0 +1,195 @@
+namespace rsusage
+
+pub const MILLIS_PER_HOUR: i64 = 3_600_000
+pub const MILLIS_PER_DAY: i64 = 86_400_000
+
+pub fn now_ms() -> i64 needs { std.sys.Clock } {
+    std.time.wall_ns() / 1_000_000
+}
+
+pub fn home_dir() -> str needs { std.sys.Env } {
+    if std.sys.Env.var("HOME") is .Some(v) { return v }
+    if std.sys.Env.var("USERPROFILE") is .Some(v) { return v }
+    if std.sys.Env.var("HOMEDRIVE") is .Some(d) && std.sys.Env.var("HOMEPATH") is .Some(p) {
+        return "${d}${p}"
+    }
+    "."
+}
+
+pub fn env_or(key: str, fallback: str) -> str needs { std.sys.Env } {
+    std.sys.Env.var(key) ?? fallback
+}
+
+pub fn xdg_data() -> str needs { std.sys.Env } {
+    if std.sys.Env.var("XDG_DATA_HOME") is .Some(v) { v } else { std.path.join(home_dir(), ".local/share") }
+}
+
+pub fn xdg_config() -> str needs { std.sys.Env } {
+    if std.sys.Env.var("XDG_CONFIG_HOME") is .Some(v) { v } else { std.path.join(home_dir(), ".config") }
+}
+
+pub fn xdg_cache() -> str needs { std.sys.Env } {
+    let base = if std.sys.Env.var("XDG_CACHE_HOME") is .Some(v) { v } else { std.path.join(home_dir(), ".cache") }
+    std.path.join(base, "rsusage")
+}
+
+pub fn app_data() -> str needs { std.sys.Env } {
+    if std.sys.Env.var("APPDATA") is .Some(v) { v } else { std.path.join(home_dir(), "AppData/Roaming") }
+}
+
+pub fn temp_dir() -> str needs { std.sys.Env } {
+    std.sys.temp_dir()
+}
+
+/// Load a named zone. `local` and a missing name use the host zone.
+pub fn load_timezone(name: Option<str>) -> Option<time.TimeZone> needs { std.sys.Fs } {
+    let zone = name ?? "local"
+    if zone == "UTC" || zone == "Etc/UTC" || zone == "utc" {
+        return .Some(time.TimeZone.utc())
+    }
+    if zone == "local" {
+        let bytes = try { std.sys.Fs.read("/etc/localtime")? } catch {
+            std.sys.IoError { .. } => return .Some(time.TimeZone.utc())
+        }
+        let parsed = try { time.TimeZone.parse(bytes)? } catch {
+            time.TzError { .. } => return .Some(time.TimeZone.utc())
+        }
+        return .Some(parsed)
+    }
+    if time.is_valid_zone_name(zone) {
+        let loaded = try { time.load_system(zone)? } catch {
+            std.sys.IoError { .. } => return .None
+            time.TzError { .. } => return .None
+        }
+        return .Some(loaded)
+    }
+    .None
+}
+
+/// `(year, month, day, hour, minute, second, millisecond)` in `tz`.
+pub fn civil_at(ms: i64, tz: time.TimeZone) -> (i32, u8, u8, u8, u8, u8, u16) {
+    let secs = std.i64.div_floor(ms, 1000)
+    let info = tz.offset_at(secs)
+    let local = ms + info.offset_secs.to_i64() * 1000
+    let days = std.i64.div_floor(local, MILLIS_PER_DAY)
+    let rem = local - days * MILLIS_PER_DAY
+    let d = std.time.civil_from_days(days)
+    let h = (rem / MILLIS_PER_HOUR).to_u8()
+    let mi = ((rem % MILLIS_PER_HOUR) / 60_000).to_u8()
+    let se = ((rem % 60_000) / 1000).to_u8()
+    let milli = (rem % 1000).to_u16()
+    (d.year, d.month + 0u8, d.day + 0u8, h, mi, se, milli)
+}
+
+pub fn pad2(n: u64) -> str {
+    if n < 10 { "0${n}" } else { "${n}" }
+}
+
+pub fn pad4(n: i64) -> str {
+    if n < 10 { "000${n}" } else if n < 100 { "00${n}" } else if n < 1000 { "0${n}" } else { "${n}" }
+}
+
+pub fn date_key(ms: i64, tz: time.TimeZone) -> str {
+    let (y, m, d, _, _, _, _) = civil_at(ms, tz)
+    "${pad4(y.to_i64())}-${pad2(m.to_u64())}-${pad2(d.to_u64())}"
+}
+
+pub fn month_key(ms: i64, tz: time.TimeZone) -> str {
+    let (y, m, _, _, _, _, _) = civil_at(ms, tz)
+    "${pad4(y.to_i64())}-${pad2(m.to_u64())}"
+}
+
+pub fn weekday_index(d: std.time.Date) -> i64 {
+    match std.time.weekday(d) {
+        .Mon => 1
+        .Tue => 2
+        .Wed => 3
+        .Thu => 4
+        .Fri => 5
+        .Sat => 6
+        .Sun => 0
+    }
+}
+
+/// Bucket key for a weekly report; dates are returned as `YYYY-MM-DD`.
+pub fn week_key(ms: i64, tz: time.TimeZone, sow: i64) -> str {
+    let days = std.i64.div_floor(ms + tz.offset_at(std.i64.div_floor(ms, 1000)).offset_secs.to_i64() * 1000, MILLIS_PER_DAY)
+    let d = std.time.civil_from_days(days)
+    let idx = weekday_index(d)
+    let back = ((idx - sow) % 7 + 7) % 7
+    let start = std.time.add_days(d, -back)
+    let (y, m, dd) = (start.year, start.month, start.day)
+    "${pad4(y.to_i64())}-${pad2(m.to_u64())}-${pad2(dd.to_u64())}"
+}
+
+pub fn date_at(ms: i64, tz: time.TimeZone) -> std.time.Date {
+    let days = std.i64.div_floor(ms + tz.offset_at(std.i64.div_floor(ms, 1000)).offset_secs.to_i64() * 1000, MILLIS_PER_DAY)
+    std.time.civil_from_days(days)
+}
+
+/// ISO-8601 UTC with exactly three millisecond digits.
+pub fn iso_ms(ms: i64) -> str {
+    let secs = std.i64.div_floor(ms, 1000)
+    let days = std.i64.div_floor(secs, 86400)
+    let rem = secs - days * 86400
+    let d = std.time.civil_from_days(days)
+    let h = (rem / 3600).to_u64()
+    let mi = ((rem % 3600) / 60).to_u64()
+    let se = (rem % 60).to_u64()
+    let milli = (ms - secs * 1000).to_u64()
+    "${pad4(d.year.to_i64())}-${pad2(d.month.to_u64())}-${pad2(d.day.to_u64())}T${pad2(h)}:${pad2(mi)}:${pad2(se)}.${pad3(milli)}Z"
+}
+
+pub fn pad3(n: u64) -> str {
+    if n < 10 { "00${n}" } else if n < 100 { "0${n}" } else { "${n}" }
+}
+
+/// Parse `YYYY-MM-DD` or `YYYYMMDD` into a validated date.
+pub fn parse_bound(value: str) -> Option<std.time.Date> {
+    let s = value.trim()
+    let digits: str = if s.len == 10 && s.byte(4) == '-' && s.byte(7) == '-' {
+        "${s[0..4]}${s[5..7]}${s[8..10]}"
+    } else {
+        s.clone()
+    }
+    if digits.len != 8 { return .None }
+    for c in digits.chars() {
+        if c < '0' || c > '9' { return .None }
+    }
+    let y = try { std.num.parse_u64(digits[0..4])? } catch { _ => return .None }
+    let m = try { std.num.parse_u64(digits[4..6])? } catch { _ => return .None }
+    let d = try { std.num.parse_u64(digits[6..8])? } catch { _ => return .None }
+    if m < 1 || m > 12 || d < 1 || d > 31 { return .None }
+    let month = std.time.Month(m.to_u8())
+    if d > std.time.days_in_month(y.to_i32(), month).to_u64() { return .None }
+    .Some(std.time.date(y.to_i32(), month, std.time.Day(d.to_u8())) ?? std.time.civil_from_days(0))
+}
+
+pub fn date_str(d: std.time.Date) -> str {
+    "${pad4(d.year.to_i64())}-${pad2(d.month.to_u64())}-${pad2(d.day.to_u64())}"
+}
+
+pub fn date_to_days(d: std.time.Date) -> i64 {
+    std.time.days_from_civil(d)
+}
+
+pub fn today_str(tz: time.TimeZone) -> str needs { std.sys.Clock } {
+    date_key(now_ms(), tz)
+}
+
+/// `--last N` as an inclusive lower date string.
+pub fn last_since_date(kind: ReportKind, n: u32, tz: time.TimeZone, sow: i64) -> str needs { std.sys.Clock } {
+    let now = now_ms()
+    let today = date_at(now, tz)
+    let back = n.saturating_sub(1).to_i64()
+    let start = match kind {
+        .Daily | .Session => std.time.add_days(today, -back)
+        .Weekly => {
+            let idx = weekday_index(today)
+            let sow_back = ((idx - sow) % 7 + 7) % 7
+            std.time.add_days(today, -(sow_back + 7 * back))
+        }
+        .Monthly => std.time.add_months(today, -back)
+    }
+    date_str(start)
+}

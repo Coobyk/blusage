@@ -4,28 +4,24 @@
 pkgname=rsusage
 pkgver=0.1.r0
 pkgrel=1
-pkgdesc="Blazing fast usage reports for coding agents - a Rust rewrite of ccusage"
+pkgdesc="Usage reports for coding agents, written in Blood"
 arch=('x86_64' 'aarch64')
 url="https://github.com/Coobyk/rsusage"
 license=('MIT')
-depends=('gcc-libs')
-makedepends=('cargo')
+depends=('clang')
+makedepends=('blood')
 conflicts=('rsusage-bin')
-# makepkg's lto option produces GCC LTO objects in bundled C deps
-# (mimalloc/sqlite) that rust-lld cannot read -> undefined mi_* symbols
 options=('!lto')
 source=("$pkgname-$pkgver.tar.gz::$url/archive/refs/tags/v$pkgver.tar.gz")
 sha256sums=('SKIP')
 
 build() {
     cd "$pkgname-$pkgver"
-    export RUSTUP_TOOLCHAIN=stable
-    export CARGO_TARGET_DIR=target
-    cargo build --release --locked
+    blood build rsusage.main -o rsusage
 }
 
 package() {
     cd "$pkgname-$pkgver"
-    install -Dm755 "target/release/rsusage" "$pkgdir/usr/bin/rsusage"
+    install -Dm755 "rsusage" "$pkgdir/usr/bin/rsusage"
     install -Dm644 LICENSE "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
 }

@@ -1,0 +1,109 @@
+namespace rsusage
+
+fn generic_dirs(id: str) -> Vec<str> needs { std.sys.Env } {
+    let home = home_dir()
+    let data = xdg_data()
+    let config = xdg_config()
+    match id {
+        "amp" => [std.path.join(data, "amp"), std.path.join(config, "amp"), std.path.join(config, "cliamp")]
+        "qwen" => [std.path.join(home, ".qwen"), std.path.join(config, "qwen")]
+        "kimi" => [std.path.join(home, ".kimi"), std.path.join(config, "kimi")]
+        "goose" => [std.path.join(data, "goose"), std.path.join(config, "goose")]
+        "copilot" => [std.path.join(home, ".copilot"), std.path.join(config, "github-copilot")]
+        "droid" => [std.path.join(home, ".factory"), std.path.join(config, "droid")]
+        "codebuff" => [std.path.join(home, ".codebuff"), std.path.join(data, "codebuff")]
+        "hermes" => [std.path.join(home, ".hermes"), std.path.join(config, "hermes")]
+        "pi" => [std.path.join(home, ".pi"), std.path.join(config, "pi")]
+        "openclaw" => [std.path.join(home, ".openclaw"), std.path.join(config, "openclaw")]
+        "antigravity" => [std.path.join(home, ".antigravity"), std.path.join(config, "antigravity")]
+        _ => []
+    }
+}
+
+pub fn entries_for(id: str) -> Vec<UsageEntry> needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    let out = match id {
+        "claude" => claude_entries()
+        "codex" => codex_entries()
+        "opencode" => opencode_entries()
+        "kilo" => kilo_entries()
+        "zcode" => zcode_entries()
+        "devin" => devin_entries()
+        "grok" => grok_entries()
+        "zed" => zed_entries()
+        "cursor" => cursor_entries()
+        "gemini" => gemini_entries()
+        _ => generic_entries(id, generic_dirs(id))
+    }
+    if id != "codex" {
+        out.sort_by { a, b => a.timestamp_ms.cmp(b.timestamp_ms) }
+    }
+    out
+}
+
+pub fn detects(id: str) -> bool needs { std.sys.Fs, std.sys.Env } {
+    match id {
+        "claude" => { for d in claude_dirs() { let e = try { std.sys.Fs.exists(d)? } catch { _ => false }; if e { return true } }; false }
+        "codex" => { let e = try { std.sys.Fs.exists(codex_dir())? } catch { _ => false }; e }
+        "opencode" => { let e = try { std.sys.Fs.exists(opencode_path())? } catch { _ => false }; e }
+        "kilo" => { let e = try { std.sys.Fs.exists(kilo_path())? } catch { _ => false }; e }
+        "zcode" => { let e = try { std.sys.Fs.exists(zcode_path())? } catch { _ => false }; e }
+        "devin" => { let e = try { std.sys.Fs.exists(devin_path())? } catch { _ => false }; e }
+        "zed" => { let e = try { std.sys.Fs.exists(zed_path())? } catch { _ => false }; e }
+        "cursor" => { let e = try { std.sys.Fs.exists(cursor_path())? } catch { _ => false }; e }
+        "grok" => { let e = try { std.sys.Fs.exists(std.path.join(home_dir(), ".grok/sessions"))? } catch { _ => false }; e }
+        "gemini" => { let e = try { std.sys.Fs.exists(std.path.join(home_dir(), ".gemini"))? } catch { _ => false }; e }
+        _ => {
+            for d in generic_dirs(id) {
+                let e = try { std.sys.Fs.exists(d)? } catch { _ => false }
+                if e { return true }
+            }
+            false
+        }
+    }
+}
+
+pub fn extension_agent(id: str) -> bool {
+    id == "devin" || id == "zed" || id == "cursor"
+}
+
+pub fn selected_agents(agent: Option<str>, all: bool) -> Vec<str> needs { std.sys.Fs, std.sys.Env } {
+    if agent is .Some(id) { return [id.clone()] }
+    let out: Vec<str> = []
+    for id in agent_ids() {
+        if !all && extension_agent(id) { continue }
+        if detects(id) { out.push(id.clone()) }
+    }
+    out
+}
+
+/// Deduplicate by `agent:key`, preserving first occurrence. Empty keys are
+/// unique (the fallback adds the entry index).
+pub fn dedup_entries(entries: Vec<UsageEntry>) -> Vec<UsageEntry> {
+    let seen: Set<str> = Set.new<str>()
+    let out: Vec<UsageEntry> = []
+    for i in 0..entries.len() {
+        let e = entries[i]
+        let key = if e.dedup_key.len == 0 { "${e.agent}:anon:${i}" } else { "${e.agent}:${e.dedup_key}" }
+        if seen.insert(key) { out.push(e.clone()) }
+    }
+    out
+}
+
+pub fn load_selected(agent: Option<str>, all: bool) -> Vec<UsageEntry> needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    let ids = selected_agents(agent, all)
+    let raw: Vec<UsageEntry> = []
+    for id in ids {
+        for e in entries_for(id) { raw.push(e.clone()) }
+    }
+    dedup_entries(raw)
+}
+
+test "dedup keeps one entry per agent and key" {
+    let base = UsageEntry {
+        agent: "a", timestamp_ms: 0, session_id: "s", model: "m", provider: "",
+        tokens: Tokens {}, cost_usd: .None, dedup_key: "k", total_override: .None,
+        is_fallback: false, project: "",
+    }
+    let out = dedup_entries([base.clone(), base.clone(), UsageEntry { agent: "b", dedup_key: "k", ..base.clone() }])
+    assert out.len() == 2
+}

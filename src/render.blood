@@ -1,0 +1,368 @@
+namespace rsusage
+
+pub fn commas(n: u64) -> str {
+    let digits = "${n}"
+    let out: str = ""
+    let len = digits.len
+    for i in 0..len {
+        if i > 0 && (len - i) % 3 == 0 { out.push(",") }
+        out.push(digits[i..i + 1])
+    }
+    out
+}
+
+pub fn money(v: f64) -> str {
+    let neg = v < 0.0
+    let cents = (if neg { -v } else { v } * 100.0).round().to_u64()
+    let body = "$$${cents / 100}.${pad2(cents % 100)}"
+    if neg { "-${body}" } else { body }
+}
+
+fn json_float_value(v: f64) -> std.json.Value {
+    if v.is_finite() && v == v.trunc() && v >= -9e15 && v <= 9e15 {
+        std.json.Value.from_i64(v.to_i64())
+    } else {
+        std.json.Value.from_f64(v)
+    }
+}
+
+fn opt_json_str(v: Option<str>) -> std.json.Value {
+    match v { .Some(s) => std.json.Value.Str { value: s.clone() }, .None => .Null }
+}
+
+fn model_json(m: ModelRow) -> std.json.Value {
+    let o = std.json.object()
+    o.push("modelName", .Str { value: m.model_name.clone() })
+    o.push("inputTokens", .from_u64(m.input_tokens))
+    o.push("outputTokens", .from_u64(m.output_tokens))
+    o.push("cacheCreationTokens", .from_u64(m.cache_creation_tokens))
+    o.push("cacheReadTokens", .from_u64(m.cache_read_tokens))
+    o.push("cost", json_float_value(m.cost))
+    if m.missing_pricing { o.push("missingPricing", .Bool { value: true }) }
+    o.finish()
+}
+
+fn models_json(rows: Vec<ModelRow>) -> std.json.Value {
+    let items = std.buf.new<std.json.Value>()
+    for r in rows { items.push(model_json(r)) }
+    .List { items }
+}
+
+fn agent_json(a: AgentRow) -> std.json.Value {
+    let o = std.json.object()
+    o.push("agent", .Str { value: a.agent.clone() })
+    let used = std.buf.new<std.json.Value>()
+    for m in a.models_used { used.push(.Str { value: m.clone() }) }
+    o.push("modelsUsed", .List { items: used })
+    o.push("inputTokens", .from_u64(a.input_tokens))
+    o.push("outputTokens", .from_u64(a.output_tokens))
+    o.push("cacheCreationTokens", .from_u64(a.cache_creation_tokens))
+    o.push("cacheReadTokens", .from_u64(a.cache_read_tokens))
+    o.push("totalTokens", .from_u64(a.total_tokens))
+    o.push("totalCost", json_float_value(a.total_cost))
+    o.push("modelBreakdowns", models_json(a.model_breakdowns))
+    o.finish()
+}
+
+fn legacy_row_json(r: Row, kind: ReportKind) -> std.json.Value {
+    let o = std.json.object()
+    let key = match kind { .Daily => "date", .Weekly => "week", .Monthly => "month", .Session => "sessionId" }
+    o.push(key, .Str { value: r.period.clone() })
+    o.push("inputTokens", .from_u64(r.input_tokens))
+    o.push("cacheCreationTokens", .from_u64(r.cache_creation_tokens))
+    o.push("cacheReadTokens", .from_u64(r.cache_read_tokens))
+    o.push("outputTokens", .from_u64(r.output_tokens))
+    o.push("reasoningOutputTokens", .from_u64(r.reasoning_tokens))
+    o.push("totalTokens", .from_u64(r.total_tokens))
+    o.push("costUSD", json_float_value(r.total_cost))
+    let mo = std.json.object()
+    let bd = r.model_breakdowns.clone()
+    bd.sort_by { a, b => a.model_name.cmp(b.model_name) }
+    for m in bd {
+        let x = std.json.object()
+        x.push("inputTokens", .from_u64(m.input_tokens))
+        x.push("cacheCreationTokens", .from_u64(m.cache_creation_tokens))
+        x.push("cacheReadTokens", .from_u64(m.cache_read_tokens))
+        x.push("outputTokens", .from_u64(m.output_tokens))
+        x.push("reasoningOutputTokens", .from_u64(m.reasoning_tokens))
+        x.push("totalTokens", .from_u64(m.total_tokens))
+        x.push("isFallback", .Bool { value: m.is_fallback })
+        if m.missing_pricing { x.push("missingPricing", .Bool { value: true }) }
+        mo.push(m.model_name.clone(), x.finish())
+    }
+    o.push("models", mo.finish())
+    if kind is .Session {
+        if r.last_activity is .Some(v) { o.push("lastActivity", .Str { value: v.clone() }) }
+        let sep = try { r.period.rfind("/")? } catch { _ => {
+            o.push("sessionFile", .Str { value: r.period.clone() })
+            o.push("directory", .Str { value: "" })
+            return o.finish()
+        } }
+        o.push("sessionFile", .Str { value: r.period[sep + 1..r.period.len].clone() })
+        o.push("directory", .Str { value: r.period[0..sep].clone() })
+    }
+    o.finish()
+}
+
+pub fn row_json(r: Row, kind: ReportKind, merged: bool, ctx: ReportCtx) -> std.json.Value {
+    let o = std.json.object()
+    if merged { o.push("agent", .Str { value: (r.agent.clone() ?? "all") }) }
+    if !merged {
+        let key = match kind {
+            .Daily => "date"
+            .Weekly => "week"
+            .Monthly => "month"
+            .Session => "sessionId"
+        }
+        o.push(key, .Str { value: r.period.clone() })
+    } else {
+        let key = match kind {
+            .Daily => "period"
+            .Weekly => "period"
+            .Monthly => "period"
+            .Session => "period"
+        }
+        o.push(key, .Str { value: r.period.clone() })
+    }
+    o.push("inputTokens", .from_u64(r.input_tokens))
+    o.push("outputTokens", .from_u64(r.output_tokens))
+    o.push("cacheCreationTokens", .from_u64(r.cache_creation_tokens))
+    o.push("cacheReadTokens", .from_u64(r.cache_read_tokens))
+    o.push("totalTokens", .from_u64(r.total_tokens))
+    o.push("totalCost", if ctx.no_cost { .from_u64(0) } else { json_float_value(r.total_cost) })
+    let used = r.models_used.clone()
+    used.sort()
+    let mu = std.buf.new<std.json.Value>()
+    for m in used { mu.push(.Str { value: m.clone() }) }
+    o.push("modelsUsed", .List { items: mu })
+    o.push("modelBreakdowns", models_json(r.model_breakdowns))
+    if merged && r.metadata_agents.len() > 0 {
+        let ao = std.json.object()
+        let ags = std.buf.new<std.json.Value>()
+        for a in r.metadata_agents { ags.push(.Str { value: a.clone() }) }
+        ao.push("agents", .List { items: ags })
+        o.push("metadata", ao.finish())
+    }
+    if merged && ctx.by_agent && !r.agent_breakdowns.is_empty() {
+        let ar = std.buf.new<std.json.Value>()
+        for a in r.agent_breakdowns { ar.push(agent_json(a)) }
+        o.push("agents", .List { items: ar })
+    }
+    if kind is .Session {
+        if r.last_activity is .Some(v) { o.push("lastActivity", .Str { value: v.clone() }) }
+        if !merged {
+            if r.first_activity is .Some(v) { o.push("firstActivity", .Str { value: v.clone() }) }
+            o.push("projectPath", .Str { value: r.project.clone() })
+        }
+    }
+    o.finish()
+}
+
+pub fn rows_json(rows: Vec<Row>, kind: ReportKind, merged: bool, ctx: ReportCtx) -> str {
+    let items = std.buf.new<std.json.Value>()
+    for r in rows {
+        if !merged && ctx.agent == "codex" { items.push(legacy_row_json(r, kind)) }
+        else { items.push(row_json(r, kind, merged, ctx)) }
+    }
+    std.json.Value.encode(.List { items })
+}
+
+pub fn totals_of(rows: Vec<Row>) -> Totals {
+    let t = Totals {}
+    for r in rows {
+        t.input_tokens += r.input_tokens
+        t.output_tokens += r.output_tokens
+        t.cache_creation_tokens += r.cache_creation_tokens
+        t.cache_read_tokens += r.cache_read_tokens
+        t.total_tokens += r.total_tokens
+        t.total_cost += r.total_cost
+        for m in r.model_breakdowns {
+            if m.missing_pricing && !t.unpriced_models.contains(m.model_name) { t.unpriced_models.push(m.model_name.clone()) }
+        }
+    }
+    t.unpriced_models.sort()
+    t
+}
+
+fn trunc(s: str, width: u64) -> str {
+    if s.len <= width { return s.clone() }
+    if width == 0 { return "" }
+    s[0..width].clone()
+}
+
+fn pad_right(s: str, width: u64) -> str {
+    let out = trunc(s, width)
+    let n: u64 = out.len
+    while n < width { out.push(" "); n += 1 }
+    out
+}
+
+fn pad_left(s: str, width: u64) -> str {
+    let out = trunc(s, width)
+    let n = width - out.len
+    let spaces: str = ""
+    for _ in 0..n { spaces.push(" ") }
+    "${spaces}${out}"
+}
+
+fn border(widths: Vec<u64>, left: str, mid: str, right: str) -> str {
+    let out = left.clone()
+    for i in 0..widths.len() {
+        for _ in 0..widths[i] + 2 { out.push("─") }
+        out.push(if i + 1 == widths.len() { right } else { mid })
+    }
+    out
+}
+
+fn table_line(cells: Vec<str>, widths: Vec<u64>, right_align: Vec<bool>) -> str {
+    let out = "│"
+    for i in 0..cells.len() {
+        out.push(" ")
+        if right_align[i] { out.push(pad_left(cells[i].clone(), widths[i])) }
+        else { out.push(pad_right(cells[i].clone(), widths[i])) }
+        out.push(" │")
+    }
+    out
+}
+
+pub fn simple_table(headers: Vec<str>, rows: Vec<Vec<str>>, right: Vec<bool>) -> str {
+    let widths: Vec<u64> = []
+    for h in headers { widths.push(std.num.max<u64>(h.len, 4)) }
+    for r in rows {
+        for i in 0..r.len() {
+            if r[i].len > widths[i] { widths[i] = r[i].len }
+            if widths[i] > 34 { widths[i] = 34 }
+        }
+    }
+    let out: str = ""
+    out.push(border(widths.clone(), "╭", "┬", "╮"))
+    out.push("\n")
+    out.push(table_line(headers, widths.clone(), right.clone()))
+    out.push("\n")
+    out.push(border(widths.clone(), "├", "┼", "┤"))
+    out.push("\n")
+    for r in rows {
+        out.push(table_line(r, widths.clone(), right.clone()))
+        out.push("\n")
+    }
+    out.push(border(widths, "╰", "┴", "╯"))
+    out.push("\n")
+    out
+}
+
+pub fn report_table(rows: Vec<Row>, kind: ReportKind, ctx: ReportCtx, detected: Vec<str>) -> str {
+    let headers: Vec<str> = ["Date", "Input", "Output", "Cache Create", "Cache Read", "Total Tokens"]
+    if !ctx.no_cost { headers.push("Cost") }
+    let data: Vec<Vec<str>> = []
+    for r in rows {
+        let period = r.period.clone()
+        if kind is .Session && period.len > 20 { period = "${period[0..10]}…${period[period.len - 6..period.len]}" }
+        let row: Vec<str> = [period, commas(r.input_tokens), commas(r.output_tokens), commas(r.cache_creation_tokens), commas(r.cache_read_tokens), commas(r.total_tokens)]
+        if !ctx.no_cost { row.push(money(r.total_cost)) }
+        data.push(row)
+    }
+    let t = totals_of(rows.clone())
+    let total: Vec<str> = ["Total".clone(), commas(t.input_tokens), commas(t.output_tokens), commas(t.cache_creation_tokens), commas(t.cache_read_tokens), commas(t.total_tokens)]
+    if !ctx.no_cost { total.push(money(t.total_cost)) }
+    data.push(total)
+    let right: Vec<bool> = if ctx.no_cost {
+        [false, true, true, true, true, true]
+    } else {
+        [false, true, true, true, true, true, true]
+    }
+    let out = "${ReportKind.label(kind)} Report"
+    if ctx.merged && !detected.is_empty() {
+        out.push("  ")
+        for i in 0..detected.len() {
+            if i > 0 { out.push(", ") }
+            out.push(detected[i].clone())
+        }
+    }
+    out.push("\n")
+    out.push(simple_table(headers, data, right))
+    out
+}
+
+pub fn totals_json(t: Totals, legacy: bool, merged: bool, no_cost: bool) -> std.json.Value {
+    let o = std.json.object()
+    o.push("inputTokens", .from_u64(t.input_tokens))
+    o.push("outputTokens", .from_u64(t.output_tokens))
+    if legacy { o.push("reasoningOutputTokens", .from_u64(0)) }
+    o.push("cacheReadTokens", .from_u64(t.cache_read_tokens))
+    o.push("cacheCreationTokens", .from_u64(t.cache_creation_tokens))
+    o.push("totalTokens", .from_u64(t.total_tokens))
+    o.push(if legacy { "costUSD" } else { "totalCost" }, if no_cost { .from_u64(0) } else { json_float_value(t.total_cost) })
+    if !t.unpriced_models.is_empty() {
+        let u = std.buf.new<std.json.Value>()
+        for m in t.unpriced_models { u.push(.Str { value: m.clone() }) }
+        o.push("unpricedModels", .List { items: u })
+    }
+    o.finish()
+}
+
+pub fn blocks_table(rows: Vec<BlockRow>, ctx: ReportCtx, detected: Vec<str>) -> str {
+    let headers: Vec<str> = ["Block Start", "End", "Active", "Entries", "Tokens", "Cost", "Projected"]
+    let data: Vec<Vec<str>> = []
+    for b in rows {
+        let projection = if b.projection_cost is .Some(c) { money(c) } else { "-" }
+        let active = if b.is_active { "yes" } else { "-" }
+        data.push([
+            b.start_time[0..16].clone(), b.end_time[0..16].clone(), active,
+            "${b.entries}", commas(b.total_tokens), money(b.cost_usd), projection,
+        ])
+    }
+    let right: Vec<bool> = [false, false, false, true, true, true, true]
+    let out: str = "Billing Blocks"
+    if !detected.is_empty() {
+        out.push("  ")
+        for i in 0..detected.len() {
+            if i > 0 { out.push(", ") }
+            out.push(detected[i].clone())
+        }
+    }
+    out.push("\n")
+    out.push(simple_table(headers, data, right))
+    out
+}
+
+pub fn blocks_json(rows: Vec<BlockRow>) -> str {
+    let items = std.buf.new<std.json.Value>()
+    for b in rows {
+        let o = std.json.object()
+        o.push("actualEndTime", opt_json_str(b.actual_end_time))
+        if b.burn_rate is .Some(br) { o.push("burnRate", json_float_value(br)) } else { o.push("burnRate", .Null) }
+        o.push("costUSD", json_float_value(b.cost_usd))
+        o.push("endTime", .Str { value: b.end_time.clone() })
+        o.push("entries", .from_u64(b.entries))
+        o.push("id", .Str { value: b.id.clone() })
+        o.push("isActive", .Bool { value: b.is_active })
+        o.push("isGap", .Bool { value: false })
+        let ms = std.buf.new<std.json.Value>()
+        for m in b.models { ms.push(.Str { value: m.clone() }) }
+        o.push("models", .List { items: ms })
+        if b.projection_cost is .Some(c) && b.projection_tokens is .Some(t) {
+            let p = std.json.object()
+            p.push("totalCost", json_float_value(c))
+            p.push("totalTokens", .from_u64(t))
+            o.push("projection", p.finish())
+        } else { o.push("projection", .Null) }
+        o.push("startTime", .Str { value: b.start_time.clone() })
+        let tc = std.json.object()
+        tc.push("inputTokens", .from_u64(b.token_counts.input_tokens))
+        tc.push("outputTokens", .from_u64(b.token_counts.output_tokens))
+        tc.push("cacheCreationInputTokens", .from_u64(b.token_counts.cache_creation_input_tokens))
+        tc.push("cacheReadInputTokens", .from_u64(b.token_counts.cache_read_input_tokens))
+        o.push("tokenCounts", tc.finish())
+        o.push("totalTokens", .from_u64(b.total_tokens))
+        if b.limit is .Some(lim) && b.projected_usage is .Some(pu) {
+            let u = std.json.object()
+            u.push("limit", .from_u64(lim))
+            u.push("projectedUsage", .from_u64(pu))
+            u.push("percentUsed", json_float_value(b.percent_used))
+            u.push("projectedPercent", json_float_value(b.projected_percent))
+            o.push("usageLimitProjection", u.finish())
+        }
+        items.push(o.finish())
+    }
+    std.json.Value.encode(.List { items })
+}

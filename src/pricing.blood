@@ -1,0 +1,347 @@
+namespace rsusage
+
+pub const TIER_200K: u64 = 200_000
+
+@derive(Copy)
+pub struct Price {
+    pub input: f64 = 0.0
+    pub output: f64 = 0.0
+    pub cache_create: f64 = 0.0
+    pub cache_read: f64 = 0.0
+    pub input_above: Option<f64> = .None
+    pub output_above: Option<f64> = .None
+    pub cache_create_above: Option<f64> = .None
+    pub cache_read_above: Option<f64> = .None
+    pub context_limit: Option<u64> = .None
+}
+
+pub struct PriceEntry {
+    pub key: str
+    pub price: Price
+    pub exact_only: bool = false
+}
+
+pub struct Pricing {
+    pub primary: Vec<PriceEntry> = []
+    pub models_dev: Vec<PriceEntry> = []
+    pub embedded: Vec<PriceEntry> = []
+}
+
+fn price_json(v: std.json.Value) -> Option<Price> {
+    if !(v is .Object) { return .None }
+    let .Some(input_value) = v.get_view("input") else { return .None }
+    let .Some(output_value) = v.get_view("output") else { return .None }
+    let .Some(input_million) = input_value.as_f64() else { return .None }
+    let .Some(output_million) = output_value.as_f64() else { return .None }
+    let input = input_million / 1_000_000.0
+    let output = output_million / 1_000_000.0
+    let cr = if v.get_view("cache_read") is .Some(c) { (c.as_f64() ?? (input_million * 0.1)) / 1_000_000.0 } else { input * 0.1 }
+    let cw = if v.get_view("cache_write") is .Some(c) { (c.as_f64() ?? (input_million * 1.25)) / 1_000_000.0 } else { input * 1.25 }
+    .Some(Price { input, output, cache_create: cw, cache_read: cr })
+}
+
+fn parse_litellm(text: str) -> Vec<PriceEntry> {
+    let out: Vec<PriceEntry> = []
+    let doc = try { std.json.Value.parse(text)? } catch { _ => return out }
+    if !(doc is .Object) { return out }
+    let .Object { keys, values } = doc else { return out }
+    for i in 0..keys.len() {
+        let key = keys[i]
+        let value = values[i]
+        if !(value is .Object) { continue }
+        let input = match value.get_view("i") {
+            .Some(v) => v.as_f64() ?? 0.0
+            .None => match value.get_view("input_cost_per_token") {
+                .Some(v) => v.as_f64() ?? 0.0
+                .None => continue
+            }
+        }
+        let output = match value.get_view("o") {
+            .Some(v) => v.as_f64() ?? 0.0
+            .None => match value.get_view("output_cost_per_token") {
+                .Some(v) => v.as_f64() ?? 0.0
+                .None => continue
+            }
+        }
+        let cc: Option<f64> = if value.get_view("cc") is .Some(c) { c.as_f64()
+            } else if value.get_view("cache_creation_input_token_cost") is .Some(c) { c.as_f64() } else { .None }
+        let cr: Option<f64> = if value.get_view("cr") is .Some(c) { c.as_f64()
+            } else if value.get_view("cache_read_input_token_cost") is .Some(c) { c.as_f64() } else { .None }
+        let p = Price {
+            input,
+            output,
+            cache_create: cc ?? input * 1.25,
+            cache_read: cr ?? input * 0.1,
+            input_above: if value.get_view("ia") is .Some(c) { c.as_f64() } else if value.get_view("input_cost_per_token_above_200k_tokens") is .Some(c) { c.as_f64() } else { .None },
+            output_above: if value.get_view("oa") is .Some(c) { c.as_f64() } else if value.get_view("output_cost_per_token_above_200k_tokens") is .Some(c) { c.as_f64() } else { .None },
+            cache_create_above: if value.get_view("cca") is .Some(c) { c.as_f64() } else if value.get_view("cache_creation_input_token_cost_above_200k_tokens") is .Some(c) { c.as_f64() } else { .None },
+            cache_read_above: if value.get_view("cra") is .Some(c) { c.as_f64() } else if value.get_view("cache_read_input_token_cost_above_200k_tokens") is .Some(c) { c.as_f64() } else { .None },
+            context_limit: if value.get_view("ctx") is .Some(c) { c.as_u64() } else if value.get_view("max_input_tokens") is .Some(c) { c.as_u64() } else { .None },
+        }
+        out.push(PriceEntry { key: key.clone(), price: p })
+    }
+    out
+}
+
+fn add_md_model(mut out: Vec<PriceEntry>, key: str, model: std.json.Value) {
+    if !(model is .Object) { return }
+    let .Some(cost) = model.get_view("cost") else { return }
+    let .Some(p) = price_json(cost) else { return }
+    let exact = if model.get_view("exactOnly") is .Some(v) { v.as_bool() ?? false } else { false }
+    let context: Option<u64> = if model.get_view("limit") is .Some(limit) {
+        if limit.get_view("context") is .Some(c) { c.as_u64() } else { .None }
+    } else {
+        .None
+    }
+    let price = p
+    price.context_limit = context
+    out.push(PriceEntry { key: key.clone(), price, exact_only: exact })
+}
+
+fn count_nested_providers(doc: std.json.Value) -> u64 {
+    if !(doc is .Object) { return 0 }
+    let .Object { keys, values } = doc else { return 0 }
+    let n: u64 = 0
+    for i in 0..keys.len() {
+        if values[i].get_view("models") is .Some(_) { n += 1 }
+    }
+    n
+}
+
+fn parse_models_dev(text: str) -> Vec<PriceEntry> {
+    let out: Vec<PriceEntry> = []
+    let doc = try { std.json.Value.parse(text)? } catch { _ => return out }
+    if !(doc is .Object) { return out }
+    let nested = count_nested_providers(doc) > 0
+    match doc {
+        .Object { keys, values } => {
+            if nested {
+                for i in 0..keys.len() {
+                    let provider = values[i]
+                    let .Some(models) = provider.get_view("models") else { continue }
+                    if !(models is .Object) { continue }
+                    match models {
+                        .Object { keys: model_keys, values: model_values } => {
+                            for j in 0..model_keys.len() {
+                                add_md_model(mut out, model_keys[j], model_values[j])
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            } else {
+                for i in 0..keys.len() {
+                    add_md_model(mut out, keys[i], values[i])
+                }
+            }
+        }
+        _ => {}
+    }
+    out
+}
+
+fn builtins() -> Vec<PriceEntry> {
+    let rows: Vec<(str, f64, f64, f64, f64)> = [
+        ("claude-opus-4-5", 5e-6, 25e-6, 6.25e-6, 0.5e-6),
+        ("claude-opus-4-6", 5e-6, 25e-6, 6.25e-6, 0.5e-6),
+        ("claude-opus-4-7", 5e-6, 25e-6, 6.25e-6, 0.5e-6),
+        ("claude-opus-4-8", 5e-6, 25e-6, 6.25e-6, 0.5e-6),
+        ("claude-haiku-4-5", 1e-6, 5e-6, 1.25e-6, 0.1e-6),
+        ("claude-opus-4", 15e-6, 75e-6, 18.75e-6, 1.5e-6),
+        ("claude-sonnet-4-6", 3e-6, 15e-6, 3.75e-6, 0.3e-6),
+        ("claude-3-5-haiku", 0.8e-6, 4e-6, 1.0e-6, 0.08e-6),
+        ("claude-3-5-haiku-20241022", 0.8e-6, 4e-6, 1.0e-6, 0.08e-6),
+        ("claude-3-opus", 15e-6, 75e-6, 18.75e-6, 1.5e-6),
+        ("claude-3-sonnet", 3e-6, 15e-6, 3.75e-6, 0.3e-6),
+        ("claude-3-haiku", 0.25e-6, 1.25e-6, 0.3e-6, 0.03e-6),
+        ("gpt-5", 1.25e-6, 10e-6, 1.25e-6, 0.125e-6),
+        ("gpt-5.5", 5e-6, 30e-6, 5e-6, 0.5e-6),
+        ("grok-4.3", 1.25e-6, 2.5e-6, 1.25e-6, 0.125e-6),
+        ("moonshot/kimi-k2.5", 0.6e-6, 3e-6, 0.75e-6, 0.1e-6),
+        ("moonshot/kimi-k2.6", 0.95e-6, 4e-6, 1.1875e-6, 0.16e-6),
+        ("gpt-5.1", 1.25e-6, 10e-6, 1.25e-6, 0.125e-6),
+        ("gpt-5.1-codex", 1.25e-6, 10e-6, 1.25e-6, 0.125e-6),
+        ("gpt-5.2-codex", 1.75e-6, 14e-6, 1.75e-6, 0.175e-6),
+        ("gpt-5.3-codex", 1.75e-6, 14e-6, 1.75e-6, 0.175e-6),
+        ("gpt-5.4", 2.5e-6, 15e-6, 2.5e-6, 0.25e-6),
+        ("gpt-5.4-mini", 0.75e-6, 4.5e-6, 0.75e-6, 0.075e-6),
+        ("gpt-5.4-nano", 0.2e-6, 1.25e-6, 0.2e-6, 0.02e-6),
+        ("gpt-5.6-sol", 5e-6, 30e-6, 6.25e-6, 0.5e-6),
+        ("gpt-5.6-terra", 2.5e-6, 15e-6, 3.125e-6, 0.25e-6),
+        ("gpt-5.6-luna", 1e-6, 6e-6, 1.25e-6, 0.1e-6),
+        ("glm-5", 1.0e-6, 3.2e-6, 0.0, 0.2e-6),
+        ("glm-5-turbo", 1.2e-6, 4.0e-6, 0.0, 0.24e-6),
+        ("glm-5.1", 1.4e-6, 4.4e-6, 0.0, 0.26e-6),
+    ]
+    let out: Vec<PriceEntry> = []
+    for i in 0..rows.len() {
+        let row = rows[i]
+        out.push(PriceEntry { key: row.0.clone(), price: Price { input: row.1, output: row.2, cache_create: row.3, cache_read: row.4 } })
+    }
+    out
+}
+
+pub fn normalize(model: str) -> str {
+    let out: str = ""
+    for c in model.chars() {
+        let b = c.to_u8()
+        if b >= 'A' && b <= 'Z' {
+            out.push("${b - 'A' + 'a'}")
+        } else if b == '.' || b == '@' {
+            out.push("-")
+        } else {
+            out.push("${b}")
+        }
+    }
+    out
+}
+
+fn boundary(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9')
+}
+
+fn contains_key(value: str, key: str) -> bool {
+    if key.len == 0 || key.len > value.len { return false }
+    let v = value
+    let at: u64 = 0
+    while at + key.len <= value.len {
+        if v[at..at + key.len] == key {
+            let pre_ok = at == 0 || !boundary(v.byte(at - 1))
+            let end = at + key.len
+            let suf_ok = end == value.len || !boundary(v.byte(end))
+            if pre_ok && suf_ok { return true }
+        }
+        at += 1
+    }
+    false
+}
+
+fn key_matches(candidate: str, model: str) -> bool {
+    contains_key(model, candidate) || contains_key(candidate, model) ||
+        contains_key(normalize(model), normalize(candidate)) ||
+        contains_key(normalize(candidate), normalize(model))
+}
+
+fn alias(model: str) -> Option<str> {
+    match model {
+        "gpt-reserve" => .Some("gpt-5.6-luna")
+        "gpt-5.6" => .Some("gpt-5.6-sol")
+        "gpt-5.3-spark" => .Some("gpt-5.3-codex-spark")
+        _ => .None
+    }
+}
+
+fn find_in(entries: [PriceEntry], model: str, fuzzy: bool) -> Option<Price> {
+    for e in entries {
+        if e.key == model { return .Some(e.price) }
+    }
+    let n = normalize(model)
+    for e in entries {
+        if normalize(e.key) == n { return .Some(e.price) }
+    }
+    if alias(model) is .Some(real) {
+        for e in entries {
+            if e.key == real { return .Some(e.price) }
+        }
+    }
+    if !fuzzy { return .None }
+    let best: Option<Price> = .None
+    let best_len: u64 = 0
+    for e in entries {
+        if e.exact_only { continue }
+        if key_matches(e.key, model) && e.key.len >= best_len {
+            best = .Some(e.price)
+            best_len = e.key.len
+        }
+    }
+    best
+}
+
+pub fn Pricing.load(offline: bool) -> Pricing needs { std.sys.Fs, std.sys.Env } {
+    let p = Pricing {}
+    let cache = xdg_cache()
+    let lit_live = try { std.sys.Fs.read_text(std.path.join(cache, "litellm_prices.json"))? } catch { _ => "" }
+    p.primary = if lit_live.len > 0 { parse_litellm(lit_live) } else { parse_litellm(LITELLM_JSON) }
+    let md_live = try { std.sys.Fs.read_text(std.path.join(cache, "modelsdev_prices.json"))? } catch { _ => "" }
+    if md_live.len > 0 { p.models_dev = parse_models_dev(md_live) }
+    p.embedded = parse_models_dev(MODELS_DEV_JSON)
+    let bs = builtins()
+    for i in 0..bs.len() {
+        let b = bs[i]
+        let exists = false
+        for e in p.primary { if e.key == b.key { exists = true } }
+        if !exists { p.primary.push(PriceEntry { key: b.key.clone(), price: b.price, exact_only: false }) }
+    }
+    p
+}
+
+pub fn Pricing.find(p: Pricing, model: str) -> Option<Price> {
+    for table in [p.primary.view_of(), p.models_dev.view_of(), p.embedded.view_of()] {
+        if find_in(table, model, false) is .Some(price) { return .Some(price) }
+    }
+    for table in [p.embedded.view_of(), p.models_dev.view_of(), p.primary.view_of()] {
+        if find_in(table, model, true) is .Some(price) { return .Some(price) }
+    }
+    .None
+}
+
+pub fn Pricing.context_limit(p: Pricing, model: str) -> Option<u64> {
+    match Pricing.find(p, model) { .Some(price) => price.context_limit, .None => .None }
+}
+
+pub fn Pricing.entry_cost(p: Pricing, e: UsageEntry) -> Option<f64> {
+    let price = Pricing.find(p, e.model) ?? return .None
+    let billable_input = if e.agent == "codex" {
+        e.tokens.input.saturating_sub(e.tokens.cache_read + e.tokens.cache_creation)
+    } else {
+        e.tokens.input
+    }
+    let over = billable_input > TIER_200K
+    let input_rate = if over { price.input_above ?? price.input } else { price.input }
+    let output_rate = if over { price.output_above ?? price.output } else { price.output }
+    let cc_rate = if over { price.cache_create_above ?? price.cache_create } else { price.cache_create }
+    let cr_rate = if over { price.cache_read_above ?? price.cache_read } else { price.cache_read }
+    .Some(
+        billable_input.to_f64() * input_rate +
+        e.tokens.output.to_f64() * output_rate +
+        e.tokens.cache_creation.to_f64() * cc_rate +
+        e.tokens.cache_read.to_f64() * cr_rate
+    )
+}
+
+pub fn Pricing.bucket_cost(p: Pricing, model: str, tokens: Tokens) -> Option<f64> {
+    let e = UsageEntry {
+        agent: "codex",
+        timestamp_ms: 0,
+        session_id: "",
+        model: model.clone(),
+        provider: "",
+        tokens,
+        cost_usd: .None,
+        dedup_key: "",
+        total_override: .None,
+        is_fallback: false,
+        project: "",
+    }
+    Pricing.entry_cost(p, e)
+}
+
+test "compressed LiteLLM keys are read per token" {
+    let text = r#"{"m":{"i":1e-6,"o":2e-6,"cr":1e-7}}"#
+    let table = parse_litellm(text)
+    assert table.len() == 1
+    assert table[0].price.input == 1e-6
+    assert table[0].price.output == 2e-6
+    assert table[0].price.cache_read == 1e-7
+}
+
+test "codex cached input is not billed twice" {
+    let p = Pricing { primary: [PriceEntry { key: "m", price: Price { input: 1e-6, output: 2e-6, cache_read: 1e-7 } }] }
+    let e = UsageEntry {
+        agent: "codex", timestamp_ms: 0, session_id: "", model: "m", provider: "",
+        tokens: Tokens { input: 1000, output: 100, cache_read: 500 }, cost_usd: .None,
+        dedup_key: "", total_override: .None, is_fallback: false, project: "",
+    }
+    let cost = Pricing.entry_cost(p, e) ?? 0.0
+    assert cost > 0.0007499 && cost < 0.0007501
+}

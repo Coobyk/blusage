@@ -1,0 +1,328 @@
+namespace rsusage
+
+pub const UNKNOWN_MODEL: str = "<unknown>"
+
+/// The five token channels shared by every reader and report.
+@derive(Copy, std.Eq, Default)
+pub struct Tokens {
+    pub input: u64 = 0
+    pub output: u64 = 0
+    pub reasoning: u64 = 0
+    pub cache_creation: u64 = 0
+    pub cache_read: u64 = 0
+}
+
+pub fn Tokens.total(t: Tokens) -> u64 {
+    t.input + t.output + t.reasoning + t.cache_creation + t.cache_read
+}
+
+pub fn Tokens.total_no_reasoning(t: Tokens) -> u64 {
+    t.input + t.output + t.cache_creation + t.cache_read
+}
+
+pub fn Tokens.is_zero(t: Tokens) -> bool {
+    t.total() == 0
+}
+
+pub fn Tokens.add(mut a: Tokens, b: Tokens) {
+    a.input += b.input
+    a.output += b.output
+    a.reasoning += b.reasoning
+    a.cache_creation += b.cache_creation
+    a.cache_read += b.cache_read
+}
+
+/// One billable event from a harness transcript.
+pub struct UsageEntry {
+    pub agent: str
+    pub timestamp_ms: i64
+    pub session_id: str
+    pub model: str
+    pub provider: str
+    pub tokens: Tokens
+    pub cost_usd: Option<f64>
+    pub dedup_key: str
+    pub total_override: Option<u64>
+    pub is_fallback: bool
+    pub project: str
+}
+
+/// Per-model aggregate inside a report row.
+pub struct ModelAgg {
+    pub name: str
+    pub tokens: Tokens = Tokens {}
+    pub long: Tokens = Tokens {}
+    pub display_cost: f64 = 0.0
+    pub calc_cost: f64 = 0.0
+    pub auto_cost: f64 = 0.0
+    pub cost_count: u64 = 0
+    pub any_missing_auto: bool = false
+    pub any_missing_calc: bool = false
+    pub total_sum: u64 = 0
+    pub display_input: u64 = 0
+    pub is_fallback: bool = false
+    pub folded_cost: Option<f64> = .None
+}
+
+/// Mutable accumulator for one period, session, or billing block.
+pub struct Acc {
+    pub tokens: Tokens = Tokens {}
+    pub cost_display: f64 = 0.0
+    pub cost_calc: f64 = 0.0
+    pub cost_auto: f64 = 0.0
+    pub total_sum: u64 = 0
+    pub display_input: u64 = 0
+    pub models: Vec<ModelAgg> = []
+    pub model_order: Vec<str> = []
+    pub agents: Vec<AgentAcc> = []
+    pub folded_cost: Option<f64> = .None
+    pub project: str = ""
+    pub last_activity_ms: i64 = 0
+    pub first_activity_ms: i64 = 0
+    pub entry_count: u64 = 0
+}
+
+/// One agent's slice of a merged accumulator.
+pub struct AgentAcc {
+    pub agent: str
+    pub tokens: Tokens = Tokens {}
+    pub models: Vec<ModelAgg> = []
+    pub model_order: Vec<str> = []
+    pub entry_count: u64 = 0
+    pub total_sum: u64 = 0
+    pub display_input: u64 = 0
+    pub cost_display: f64 = 0.0
+    pub cost_calc: f64 = 0.0
+    pub cost_auto: f64 = 0.0
+    pub folded_cost: Option<f64> = .None
+}
+
+pub fn ModelAgg.find(models: [ModelAgg], name: str) -> Option<u64> {
+    let i: u64 = 0
+    while i < models.len() {
+        if models[i].name == name { return .Some(i) }
+        i += 1
+    }
+    .None
+}
+
+pub fn AgentAcc.find(agents: [AgentAcc], id: str) -> Option<u64> {
+    let i: u64 = 0
+    while i < agents.len() {
+        if agents[i].agent == id { return .Some(i) }
+        i += 1
+    }
+    .None
+}
+
+pub fn ModelAgg.add_entry(mut m: ModelAgg, e: UsageEntry, stored: Option<f64>, calc: Option<f64>, auto: f64) {
+    let extra = if e.agent == "codex" {
+        e.tokens.input.saturating_sub(e.tokens.cache_read + e.tokens.cache_creation)
+    } else {
+        e.tokens.input
+    }
+    m.tokens.add(e.tokens)
+    m.display_input += extra
+    m.total_sum += e.total_override ?? e.tokens.total()
+    m.is_fallback = m.is_fallback || e.is_fallback
+    if calc is .None && e.tokens.total() > 0 {
+        let gt_zero = e.agent == "kilo" || e.agent == "opencode" || e.agent == "hermes"
+        if stored is .Some(c) {
+            if gt_zero && c > 0.0 {
+                m.any_missing_auto = m.any_missing_auto
+            } else if gt_zero {
+                m.any_missing_auto = true
+            }
+        } else {
+            m.any_missing_auto = true
+        }
+        if gt_zero {
+            if stored is .None || (stored ?? 0.0) <= 0.0 { m.any_missing_calc = true }
+        }
+    }
+    if stored is .Some(c) {
+        m.display_cost += c
+        m.cost_count += 1
+    }
+    if calc is .Some(c) { m.calc_cost += c }
+    m.auto_cost += auto
+}
+
+/// Add one entry to a report accumulator.
+pub fn Acc.add(mut a: Acc, e: UsageEntry, calc: Option<f64>, merged: bool) {
+    let stored: Option<f64> = if e.agent == "opencode" {
+        match e.cost_usd {
+            .Some(c) => if c > 0.0 { .Some(c) } else { .None }
+            .None => .None
+        }
+    } else if e.agent == "codex" {
+        calc
+    } else {
+        e.cost_usd
+    }
+    let auto = stored ?? calc ?? 0.0
+    let display_input = if e.agent == "codex" {
+        e.tokens.input.saturating_sub(e.tokens.cache_read + e.tokens.cache_creation)
+    } else {
+        e.tokens.input
+    }
+    a.tokens.add(e.tokens)
+    a.display_input += display_input
+    a.cost_display += stored ?? 0.0
+    a.cost_calc += calc ?? 0.0
+    a.cost_auto += auto
+    a.total_sum += e.total_override ?? e.tokens.total()
+    a.entry_count += 1
+    match ModelAgg.find(a.models.view_of(), e.model) {
+        .Some(i) => ModelAgg.add_entry(mut a.models[i], e, stored, calc, auto)
+        .None => {
+            a.model_order.push(e.model.clone())
+            let m = ModelAgg { name: e.model.clone() }
+            ModelAgg.add_entry(mut m, e, stored, calc, auto)
+            a.models.push(m)
+        }
+    }
+    if merged {
+        match AgentAcc.find(a.agents.view_of(), e.agent) {
+            .Some(i) => {
+                a.agents[i].tokens.add(e.tokens)
+                a.agents[i].display_input += display_input
+                a.agents[i].total_sum += e.total_override ?? e.tokens.total()
+                a.agents[i].entry_count += 1
+                a.agents[i].cost_display += stored ?? 0.0
+                a.agents[i].cost_calc += calc ?? 0.0
+                a.agents[i].cost_auto += auto
+                match ModelAgg.find(a.agents[i].models.view_of(), e.model) {
+                    .Some(j) => ModelAgg.add_entry(mut a.agents[i].models[j], e, stored, calc, auto)
+                    .None => {
+                        a.agents[i].model_order.push(e.model.clone())
+                        let m = ModelAgg { name: e.model.clone() }
+                        ModelAgg.add_entry(mut m, e, stored, calc, auto)
+                        a.agents[i].models.push(m)
+                    }
+                }
+            }
+            .None => {
+                let s = AgentAcc { agent: e.agent.clone() }
+                s.tokens.add(e.tokens)
+                s.display_input += display_input
+                s.total_sum += e.total_override ?? e.tokens.total()
+                s.entry_count = 1
+                s.cost_display = stored ?? 0.0
+                s.cost_calc = calc ?? 0.0
+                s.cost_auto = auto
+                s.model_order.push(e.model.clone())
+                let m = ModelAgg { name: e.model.clone() }
+                ModelAgg.add_entry(mut m, e, stored, calc, auto)
+                s.models.push(m)
+                a.agents.push(move s)
+            }
+        }
+    }
+    if a.project.len() == 0 && e.project.len() > 0 { a.project = e.project.clone() }
+    if a.last_activity_ms == 0 || e.timestamp_ms > a.last_activity_ms { a.last_activity_ms = e.timestamp_ms }
+    if a.first_activity_ms == 0 || e.timestamp_ms < a.first_activity_ms { a.first_activity_ms = e.timestamp_ms }
+}
+
+/// Serializable row used by JSON output and tables.
+pub struct ModelRow {
+    pub model_name: str
+    pub input_tokens: u64
+    pub output_tokens: u64
+    pub cache_creation_tokens: u64
+    pub cache_read_tokens: u64
+    pub cost: f64
+    pub reasoning_tokens: u64 = 0
+    pub total_tokens: u64 = 0
+    pub is_fallback: bool = false
+    pub missing_pricing: bool = false
+}
+
+pub struct AgentRow {
+    pub agent: str
+    pub input_tokens: u64
+    pub output_tokens: u64
+    pub cache_creation_tokens: u64
+    pub cache_read_tokens: u64
+    pub total_tokens: u64
+    pub total_cost: f64
+    pub models_used: Vec<str>
+    pub model_breakdowns: Vec<ModelRow>
+}
+
+pub struct Row {
+    pub agent: Option<str>
+    pub period: str
+    pub input_tokens: u64
+    pub output_tokens: u64
+    pub cache_creation_tokens: u64
+    pub cache_read_tokens: u64
+    pub total_tokens: u64
+    pub total_cost: f64
+    pub reasoning_tokens: u64 = 0
+    pub first_activity: Option<str> = .None
+    pub last_activity: Option<str> = .None
+    pub project: str = ""
+    pub models_used: Vec<str>
+    pub model_breakdowns: Vec<ModelRow>
+    pub metadata_agents: Vec<str> = []
+    pub agent_breakdowns: Vec<AgentRow> = []
+}
+
+pub struct Totals {
+    pub input_tokens: u64 = 0
+    pub output_tokens: u64 = 0
+    pub cache_creation_tokens: u64 = 0
+    pub cache_read_tokens: u64 = 0
+    pub total_tokens: u64 = 0
+    pub total_cost: f64 = 0.0
+    pub unpriced_models: Vec<str> = []
+}
+
+pub fn Row.totals(r: Row) -> Totals {
+    Totals {
+        input_tokens: r.input_tokens,
+        output_tokens: r.output_tokens,
+        cache_creation_tokens: r.cache_creation_tokens,
+        cache_read_tokens: r.cache_read_tokens,
+        total_tokens: r.total_tokens,
+        total_cost: r.total_cost,
+    }
+}
+
+/// A billing block.
+pub struct Block {
+    pub start_ms: i64
+    pub end_ms: i64
+    pub acc: Acc
+    pub is_active: bool
+}
+
+@derive(Copy)
+pub struct BlockTokens {
+    pub input_tokens: u64
+    pub output_tokens: u64
+    pub cache_creation_input_tokens: u64
+    pub cache_read_input_tokens: u64
+}
+
+pub struct BlockRow {
+    pub actual_end_time: Option<str>
+    pub burn_rate: Option<f64>
+    pub tokens_per_minute: f64
+    pub cost_usd: f64
+    pub end_time: str
+    pub entries: u64
+    pub id: str
+    pub is_active: bool
+    pub models: Vec<str>
+    pub projection_cost: Option<f64>
+    pub projection_tokens: Option<u64>
+    pub start_time: str
+    pub token_counts: BlockTokens
+    pub total_tokens: u64
+    pub limit: Option<u64>
+    pub projected_usage: Option<u64>
+    pub percent_used: f64
+    pub projected_percent: f64
+}

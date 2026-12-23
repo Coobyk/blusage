@@ -1,0 +1,405 @@
+namespace rsusage
+
+/// Cost source for a report, mirroring ccusage's `--mode`.
+@derive(cli.Value, std.Eq, Copy, std.Show)
+pub enum CostMode {
+    @cli.Value(name: "auto")
+    Auto,
+    @cli.Value(name: "calculate")
+    Calculate,
+    @cli.Value(name: "display")
+    Display,
+}
+
+/// Row ordering.
+@derive(cli.Value, std.Eq, Copy, std.Show)
+pub enum SortOrder {
+    @cli.Value(name: "asc")
+    Asc,
+    @cli.Value(name: "desc")
+    Desc,
+}
+
+/// First day of a weekly bucket.
+@derive(cli.Value, std.Eq, Copy, std.Show)
+pub enum WeekStart {
+    @cli.Value(name: "sunday")
+    Sunday,
+    @cli.Value(name: "monday")
+    Monday,
+    @cli.Value(name: "tuesday")
+    Tuesday,
+    @cli.Value(name: "wednesday")
+    Wednesday,
+    @cli.Value(name: "thursday")
+    Thursday,
+    @cli.Value(name: "friday")
+    Friday,
+    @cli.Value(name: "saturday")
+    Saturday,
+}
+
+pub fn WeekStart.index(w: WeekStart) -> i64 {
+    match w {
+        .Sunday => 0
+        .Monday => 1
+        .Tuesday => 2
+        .Wednesday => 3
+        .Thursday => 4
+        .Friday => 5
+        .Saturday => 6
+    }
+}
+
+/// Every flag accepted by a report-like command.
+@derive(cli.Command)
+pub struct ReportOptions {
+    @cli.Command(short: "j", long: "json", help: "Output JSON")
+    json: bool = false,
+    @cli.Command(short: "s", long: "since", help: "Start date (YYYY-MM-DD)")
+    since: Option<str> = .None,
+    @cli.Command(short: "u", long: "until", help: "End date, inclusive")
+    until: Option<str> = .None,
+    @cli.Command(short: "z", long: "timezone", help: "IANA timezone or local")
+    timezone: Option<str> = .None,
+    @cli.Command(short: "m", long: "mode", help: "Cost calculation mode")
+    mode: CostMode = .Auto,
+    @cli.Command(short: "b", long: "breakdown", help: "Show per-model costs")
+    breakdown: bool = false,
+    @cli.Command(short: "o", long: "order", help: "Sort order")
+    order: Option<SortOrder> = .None,
+    @cli.Command(short: "O", long: "offline", help: "Use cached pricing only")
+    offline: bool = false,
+    @cli.Command(long: "no-offline", help: "Allow fresh pricing data")
+    no_offline: bool = false,
+    @cli.Command(long: "all", help: "Include extension agents")
+    all: bool = false,
+    @cli.Command(long: "by-agent", help: "Include per-agent breakdowns")
+    by_agent: bool = false,
+    @cli.Command(long: "compact", help: "Force compact tables")
+    compact: bool = false,
+    @cli.Command(long: "no-cost", help: "Hide cost columns")
+    no_cost: bool = false,
+    @cli.Command(long: "color", help: "Enable color")
+    color: bool = false,
+    @cli.Command(long: "no-color", help: "Disable color")
+    no_color: bool = false,
+    @cli.Command(long: "config", help: "Configuration file")
+    config: Option<str> = .None,
+    @cli.Command(long: "instances", help: "Aggregate Claude instances")
+    instances: bool = false,
+    @cli.Command(short: "d", long: "debug", help: "Show pricing diagnostics")
+    debug: bool = false,
+    @cli.Command(long: "debug-samples", help: "Discrepancy sample count")
+    debug_samples: Option<u32> = .None,
+    @cli.Command(short: "p", long: "project", help: "Filter by project")
+    project: Option<str> = .None,
+    @cli.Command(long: "project-aliases", help: "Project alias map")
+    project_aliases: Option<str> = .None,
+    @cli.Command(short: "q", long: "jq", help: "Pipe JSON through jq")
+    jq: Option<str> = .None,
+    @cli.Command(long: "speed", help: "Codex speed tier")
+    speed: Option<str> = .None,
+    @cli.Command(long: "pi-path", help: "Custom pi data path")
+    pi_path: Option<str> = .None,
+    @cli.Command(long: "open-claw-path", help: "Custom OpenClaw data path")
+    open_claw_path: Option<str> = .None,
+    @cli.Command(long: "single-thread", help: "Serialize JSONL loading")
+    single_thread: bool = false,
+    @cli.Command(long: "sections", help: "Comma-separated report sections")
+    sections: Option<str> = .None,
+    @cli.Command(long: "last", help: "Most recent N periods")
+    last: Option<u32> = .None,
+    @cli.Command(short: "w", long: "start-of-week", help: "First weekday")
+    start_of_week: Option<WeekStart> = .None,
+    @cli.Command(short: "i", long: "id", help: "Session id")
+    id: Option<str> = .None,
+    @cli.Command(long: "live", help: "Live-updating block view")
+    live: bool = false,
+    @cli.Command(short: "a", long: "active", help: "Only the active block")
+    active: bool = false,
+    @cli.Command(short: "r", long: "recent", help: "Blocks from the last three days")
+    recent: bool = false,
+    @cli.Command(short: "t", long: "token-limit", help: "Quota token limit")
+    token_limit: Option<str> = .None,
+    @cli.Command(short: "n", long: "session-length", help: "Block length in hours")
+    session_length: f64 = 5.0,
+    @cli.Command(short: "B", long: "visual-burn-rate", help: "Burn-rate indicator")
+    visual_burn_rate: str = "off",
+    @cli.Command(long: "cost-source", help: "Statusline cost source")
+    cost_source: str = "auto",
+    @cli.Command(long: "cache", help: "Enable statusline cache")
+    cache: bool = true,
+    @cli.Command(long: "no-cache", help: "Disable statusline cache")
+    no_cache: bool = false,
+    @cli.Command(long: "refresh-interval", help: "Statusline cache seconds")
+    refresh_interval: u64 = 1,
+    @cli.Command(long: "context-low-threshold", help: "Context green threshold")
+    context_low_threshold: u8 = 50,
+    @cli.Command(long: "context-medium-threshold", help: "Context yellow threshold")
+    context_medium_threshold: u8 = 80,
+}
+
+/// Root parser shell; `ReportOptions` is flattened into it.
+@derive(cli.Command)
+@cli.Command(
+    name: "rsusage",
+    version: "0.2.1",
+    about: "Fast usage reports for coding agents",
+    after_help: "Commands: daily, weekly, monthly, session, blocks, statusline\nAgents: claude, codex, opencode, amp, droid, codebuff, hermes, pi, goose, openclaw, kilo, copilot, gemini, antigravity, kimi, qwen, grok, zcode, devin, zed, cursor",
+)
+pub struct OptionsCli {
+    options: ReportOptions,
+}
+
+/// The period section to build.
+@derive(std.Eq, Copy, std.Show)
+pub enum ReportKind {
+    Daily,
+    Weekly,
+    Monthly,
+    Session,
+}
+
+pub fn ReportKind.name(k: ReportKind) -> str {
+    match k {
+        .Daily => "daily"
+        .Weekly => "weekly"
+        .Monthly => "monthly"
+        .Session => "session"
+    }
+}
+
+pub fn ReportKind.label(k: ReportKind) -> str {
+    match k {
+        .Daily => "Daily"
+        .Weekly => "Weekly"
+        .Monthly => "Monthly"
+        .Session => "Session"
+    }
+}
+
+pub fn ReportKind.from_name(s: str) -> Option<ReportKind> {
+    match s {
+        "daily" => .Some(.Daily)
+        "weekly" => .Some(.Weekly)
+        "monthly" => .Some(.Monthly)
+        "session" => .Some(.Session)
+        _ => .None,
+    }
+}
+
+/// Which top-level command family was requested.
+@derive(std.Eq, Copy, std.Show)
+pub enum CommandKind {
+    Report,
+    Blocks,
+    Statusline,
+}
+
+pub struct Invocation {
+    pub command: CommandKind,
+    pub report: ReportKind,
+    pub agent: Option<str>,
+    pub options: ReportOptions,
+    pub help_text: Option<str>,
+}
+
+pub const DEFAULT_SESSION_HOURS: f64 = 5.0
+
+pub fn known_agent(id: str) -> bool {
+    match id {
+        "claude" | "codex" | "opencode" | "amp" | "droid" | "codebuff" | "hermes" | "pi"
+        | "goose" | "openclaw" | "kilo" | "copilot" | "gemini" | "antigravity" | "kimi"
+        | "qwen" | "grok" | "zcode" | "devin" | "cursor" | "zed" => true,
+        _ => false,
+    }
+}
+
+pub fn agent_ids() -> Vec<str> {
+    [
+        "claude", "codex", "opencode", "kilo", "zcode", "devin", "grok", "zed", "cursor",
+        "gemini", "amp", "qwen", "kimi", "goose", "copilot", "droid", "codebuff", "hermes",
+        "pi", "openclaw", "antigravity",
+    ]
+}
+
+pub fn agent_display(id: str) -> str {
+    match id {
+        "claude" => "Claude"
+        "codex" => "Codex"
+        "opencode" => "OpenCode"
+        "amp" => "Amp"
+        "droid" => "Droid"
+        "codebuff" => "Codebuff"
+        "hermes" => "Hermes"
+        "pi" => "Pi"
+        "goose" => "Goose"
+        "openclaw" => "OpenClaw"
+        "kilo" => "Kilo"
+        "copilot" => "Copilot"
+        "gemini" => "Gemini"
+        "antigravity" => "Antigravity"
+        "kimi" => "Kimi"
+        "qwen" => "Qwen"
+        "grok" => "Grok"
+        "zcode" => "ZCode"
+        "devin" => "Devin"
+        "zed" => "Zed"
+        "cursor" => "Cursor"
+        _ => "Agent"
+    }
+}
+
+pub fn upstream_display(id: str) -> str {
+    match id {
+        "claude" => "Claude Code"
+        "codex" => "Codex"
+        "opencode" => "OpenCode"
+        "amp" => "Amp"
+        "droid" => "Droid"
+        "codebuff" => "Codebuff"
+        "hermes" => "Hermes"
+        "pi" => "pi-agent"
+        "goose" => "Goose"
+        "kilo" => "Kilo"
+        "copilot" => "GitHub Copilot CLI"
+        "gemini" => "Gemini CLI"
+        "antigravity" => "Antigravity"
+        "kimi" => "Kimi"
+        "qwen" => "Qwen"
+        "openclaw" => "OpenClaw"
+        "grok" => "Grok"
+        "zcode" => "ZCode"
+        "devin" => "Devin"
+        "zed" => "Zed"
+        "cursor" => "Cursor"
+        _ => "Agent"
+    }
+}
+
+pub fn legacy_json(id: str) -> bool {
+    id == "codex"
+}
+
+fn option_takes_value(w: str) -> bool {
+    match w {
+        "-s" | "--since" | "-u" | "--until" | "--last" | "-m" | "--mode" | "--debug-samples"
+        | "-o" | "--order" | "-z" | "--timezone" | "-q" | "--jq" | "--config" | "-p"
+        | "--project" | "--project-aliases" | "-w" | "--start-of-week" | "-i" | "--id"
+        | "-t" | "--token-limit" | "-n" | "--session-length" | "-B" | "--visual-burn-rate"
+        | "--cost-source" | "--refresh-interval" | "--context-low-threshold"
+        | "--context-medium-threshold" | "--speed" | "--pi-path" | "--open-claw-path"
+        | "--sections" => true,
+        _ => false,
+    }
+}
+
+fn command_at(words: Vec<str>, at: u64) -> Option<str> {
+    if at < words.len() { .Some(words[at].clone()) } else { .None }
+}
+
+fn report_supported(agent: str, report: str) -> bool {
+    match agent {
+        "claude" => true,
+        "opencode" | "devin" | "zed" | "cursor" => {
+            report != "blocks" && report != "statusline"
+        }
+        _ => report == "daily" || report == "monthly" || report == "session",
+    }
+}
+
+fn unsupported_message(agent: str, report: str) -> str {
+    let display = upstream_display(agent)
+    if report == "blocks" || report == "statusline" {
+        "The \"$report\" report is only available for Claude Code usage.\nUse \"ccusage $agent daily\" for $display usage reports.\nRun 'ccusage --help' for usage."
+    } else {
+        "The \"$report\" report is not available for $display usage.\nUse \"ccusage $agent daily\" for $display usage reports.\nRun 'ccusage --help' for usage."
+    }
+}
+
+/// Parse one invocation. Command words are found first so flags may appear on
+/// either side, then the derived parser reads the remaining option tokens.
+pub fn parse_invocation(words: Vec<str>) -> Invocation fails { cli.Usage } {
+    let commands: Vec<u64> = []
+    let i: u64 = 0
+    while i < words.len() {
+        let w = words[i].clone()
+        if w.starts_with("-") {
+            if option_takes_value(w) && !w.contains("=") { i += 2 } else { i += 1 }
+            continue
+        }
+        if ReportKind.from_name(w).is_some()
+            || w == "blocks" || w == "statusline" || known_agent(w)
+        {
+            commands.push(i)
+        } else if commands.len() == 0 {
+            fail cli.refuse("error: unrecognized command '$w'\n\nRun 'rsusage --help' for usage.")
+        }
+        i += 1
+    }
+
+    let command = CommandKind.Report
+    let report = ReportKind.Daily
+    let agent: Option<str> = .None
+    if commands.len() > 0 {
+        let first = words[commands[0]].clone()
+        if known_agent(first) {
+            agent = .Some(first.clone())
+            if commands.len() > 1 {
+                let second = words[commands[1]].clone()
+                if second == "blocks" { command = .Blocks }
+                else if second == "statusline" { command = .Statusline }
+                else {
+                    let .Some(k) = ReportKind.from_name(second) else {
+                        fail cli.refuse("error: unrecognized command '$second'")
+                    }
+                    report = k
+                }
+                if commands.len() > 2 {
+                    let extra = words[commands[2]].clone()
+                    fail cli.refuse("error: unexpected argument '$extra' found")
+                }
+            }
+            if agent is .Some(id) {
+                let verb = match command {
+                    .Report => ReportKind.name(report)
+                    .Blocks => "blocks"
+                    .Statusline => "statusline"
+                }
+                if !report_supported(id, verb) {
+                    fail cli.refuse(unsupported_message(id, verb))
+                }
+            }
+        } else if first == "blocks" {
+            command = .Blocks
+        } else if first == "statusline" {
+            command = .Statusline
+        } else {
+            let .Some(k) = ReportKind.from_name(first) else { fail cli.refuse("error: bad command") }
+            report = k
+        }
+        if commands.len() > 1 && first != "blocks" && first != "statusline" && !known_agent(first) {
+            let extra = words[commands[1]].clone()
+            fail cli.refuse("error: unexpected argument '$extra' found")
+        }
+    }
+
+    let rest: Vec<str> = []
+    let j: u64 = 0
+    while j < words.len() {
+        if !commands.contains(j) {
+            let w = words[j].clone()
+            if w == "-i" {
+                let context_session = command is .Report && report is .Session && agent != .Some("pi")
+                let claude_daily = agent == .Some("claude") && command is .Report && report is .Daily
+                if context_session { w = "--id" } else if claude_daily { w = "--instances" }
+            }
+            rest.push(w)
+        }
+        j += 1
+    }
+
+    let parsed = try { cli.parse<OptionsCli>(rest)? } catch { u => fail u }
+    Invocation { command, report, agent, options: parsed.options, help_text: .None }
+}

@@ -1,0 +1,551 @@
+namespace rsusage
+
+pub fn is_jsonl(path: str) -> bool {
+    path.ends_with(".jsonl")
+}
+
+fn basename(path: str) -> str {
+    let i = try { path.rfind("/")? } catch { _ => return path.clone() }
+    path[i + 1..path.len].clone()
+}
+
+fn dirname(path: str) -> str {
+    let i = try { path.rfind("/")? } catch { _ => return "" }
+    path[0..i].clone()
+}
+
+fn stem(path: str) -> str {
+    let name = basename(path)
+    let i = try { name.rfind(".")? } catch { _ => return name }
+    name[0..i].clone()
+}
+
+pub fn walk_files(dir: str, suffix: str, depth: u8) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    walk_into(dir, suffix, depth, mut out)
+    out.sort()
+    out
+}
+
+fn walk_into(dir: str, suffix: str, depth: u8, mut out: Vec<str>) needs { std.sys.Fs } {
+    if depth == 0 { return }
+    let entries = try { std.sys.Fs.list(dir)? } catch { _ => return }
+    for e in entries {
+        let path = std.path.join(dir, e.name)
+        match e.kind {
+            .Dir => walk_into(path, suffix, depth - 1, mut out)
+            .File => if path.ends_with(suffix) { out.push(path) }
+            _ => {}
+        }
+    }
+}
+
+fn num(v: std.json.Value, key: str) -> u64 {
+    if v.get_view(key) is .Some(x) { x.as_u64() ?? 0 } else { 0 }
+}
+
+fn fnum(v: std.json.Value, key: str) -> Option<f64> {
+    if v.get_view(key) is .Some(x) { x.as_f64() } else { .None }
+}
+
+fn strv(v: std.json.Value, key: str) -> Option<str> {
+    if v.get_view(key) is .Some(x) { x.as_str() } else { .None }
+}
+
+fn digits2(s: str, at: u64) -> Option<u64> {
+    if at + 2 > s.len { return .None }
+    let a = s.byte(at)
+    let b = s.byte(at + 1)
+    if a < '0' || a > '9' || b < '0' || b > '9' { return .None }
+    .Some((a - '0').to_u64() * 10 + (b - '0').to_u64())
+}
+
+fn digits4(s: str, at: u64) -> Option<u64> {
+    if at + 4 > s.len { return .None }
+    let a = s.byte(at)
+    let b = s.byte(at + 1)
+    let c = s.byte(at + 2)
+    let d = s.byte(at + 3)
+    if a < '0' || a > '9' || b < '0' || b > '9' || c < '0' || c > '9' || d < '0' || d > '9' { return .None }
+    .Some((a - '0').to_u64() * 1000 + (b - '0').to_u64() * 100 + (c - '0').to_u64() * 10 + (d - '0').to_u64())
+}
+
+/// Parse an RFC3339 timestamp, ignoring sub-millisecond precision.
+pub fn parse_iso_ms(s: str) -> Option<i64> {
+    let t = s.trim()
+    if t.len < 19 { return .None }
+    let year = digits4(t, 0) ?? return .None
+    let month = digits2(t, 5) ?? return .None
+    let day = digits2(t, 8) ?? return .None
+    let hour = digits2(t, 11) ?? return .None
+    let minute = digits2(t, 14) ?? return .None
+    let second = digits2(t, 17) ?? return .None
+    if t.byte(4) != '-' || t.byte(7) != '-' || t.byte(10) != 'T' || t.byte(13) != ':' || t.byte(16) != ':' { return .None }
+    let pos: u64 = 19
+    let milli: i64 = 0
+    if pos < t.len && t.byte(pos) == '.' {
+        pos += 1
+        let start = pos
+        while pos < t.len && t.byte(pos) >= '0' && t.byte(pos) <= '9' { pos += 1 }
+        let n = pos - start
+        if n == 0 { return .None }
+        let take = std.num.min<u64>(n, 3)
+        let frac = try { std.num.parse_u64(t[start..start + take])? } catch { _ => return .None }
+        milli = if take == 1 { frac.to_i64() * 100 } else if take == 2 { frac.to_i64() * 10 } else { frac.to_i64() }
+    }
+    let offset_min: i64 = 0
+    if pos < t.len {
+        let c = t.byte(pos)
+        if c == 'Z' || c == 'z' {
+            pos += 1
+        } else if c == '+' || c == '-' {
+            let oh = digits2(t, pos + 1) ?? return .None
+            let om = digits2(t, pos + 4) ?? return .None
+            offset_min = (oh * 60 + om).to_i64()
+            if c == '-' { offset_min = -offset_min }
+            pos += 6
+        }
+    }
+    if pos != t.len { return .None }
+    let date = std.time.date(year.to_i32(), std.time.Month(month.to_u8()), std.time.Day(day.to_u8())) ?? return .None
+    let days = std.time.days_from_civil(date)
+    .Some(days * MILLIS_PER_DAY + hour.to_i64() * MILLIS_PER_HOUR + minute.to_i64() * 60_000 + second.to_i64() * 1000 + milli - offset_min * 60_000)
+}
+
+pub fn epoch_to_ms(n: i64) -> i64 {
+    let a = n.abs()
+    if a < 100_000_000_000 { n * 1000 }
+    else if a < 100_000_000_000_000 { n }
+    else if a < 100_000_000_000_000_000 { n / 1000 }
+    else { n / 1_000_000 }
+}
+
+pub fn parse_ts(v: std.json.Value) -> Option<i64> {
+    if v is .Str { .. } {
+        let s = v.as_str() ?? return .None
+        if parse_iso_ms(s) is .Some(ms) { return .Some(ms) }
+        let n = try { std.num.parse_i64(s.trim())? } catch { _ => return .None }
+        return .Some(epoch_to_ms(n))
+    }
+    if v is .Number { .. } {
+        if v.as_i64() is .Some(n) { return .Some(epoch_to_ms(n)) }
+        if v.as_f64() is .Some(f) { return .Some(epoch_to_ms(f.to_i64())) }
+    }
+    .None
+}
+
+fn read_lines(path: str) -> Vec<str> needs { std.sys.Fs } {
+    let text = try { std.sys.Fs.read_text(path)? } catch { _ => return [] }
+    text.lines()
+}
+
+pub fn claude_dirs() -> Vec<str> needs { std.sys.Env } {
+    let dirs: Vec<str> = []
+    if std.sys.Env.var("CLAUDE_CONFIG_DIR") is .Some(cfg) {
+        for d in cfg.split(":") {
+            if d.len > 0 { dirs.push(std.path.join(d, "projects")) }
+        }
+    }
+    let h = home_dir()
+    dirs.push(std.path.join(h, ".claude/projects"))
+    dirs.push(std.path.join(h, ".config/claude/projects"))
+    dirs
+}
+
+fn claude_entry(v: std.json.Value, project: str, session: str) -> Option<UsageEntry> {
+    let .Some(msg) = v.get_view("message") else { return .None }
+    let .Some(usage) = msg.get_view("usage") else { return .None }
+    if !(usage is .Object) { return .None }
+    let tokens = Tokens {
+        input: num(usage, "input_tokens"),
+        output: num(usage, "output_tokens"),
+        reasoning: 0,
+        cache_creation: num(usage, "cache_creation_input_tokens"),
+        cache_read: num(usage, "cache_read_input_tokens"),
+    }
+    if tokens.is_zero() { return .None }
+    let .Some(tsv) = v.get_view("timestamp") else { return .None }
+    let ts = parse_ts(tsv) ?? return .None
+    let model = strv(msg, "model") ?? UNKNOWN_MODEL
+    let dedup = if strv(msg, "id") is .Some(m) {
+        if strv(v, "requestId") is .Some(r) { "$m:$r" }
+        else if strv(v, "request_id") is .Some(r) { "$m:$r" }
+        else { "" }
+    } else { "" }
+    .Some(UsageEntry {
+        agent: "claude",
+        timestamp_ms: ts,
+        session_id: session.clone(),
+        model: model.clone(),
+        provider: "",
+        tokens,
+        cost_usd: match fnum(v, "costUSD") { .Some(c) => .Some(c), .None => fnum(v, "cost_usd") },
+        dedup_key: dedup,
+        total_override: .None,
+        is_fallback: false,
+        project: project.clone(),
+    })
+}
+
+pub fn claude_entries() -> Vec<UsageEntry> needs { std.sys.Fs, std.sys.Env } {
+    let files: Vec<str> = []
+    for d in claude_dirs() {
+        for f in walk_files(d, ".jsonl", 8) { files.push(f.clone()) }
+    }
+    files.sort()
+    let out: Vec<UsageEntry> = []
+    for path in files {
+        let project = basename(dirname(path))
+        let session = stem(path)
+        for line in read_lines(path) {
+            if line.trim().len < 3 { continue }
+            let v = try { std.json.Value.parse(line.trim())? } catch { _ => continue }
+            if claude_entry(v, project.clone(), session.clone()) is .Some(e) { out.push(e) }
+        }
+    }
+    out
+}
+
+fn codex_dir() -> str needs { std.sys.Env } {
+    let root = std.sys.Env.var("CODEX_HOME") ?? std.path.join(home_dir(), ".codex")
+    std.path.join(root, "sessions")
+}
+
+fn codex_usage(u: std.json.Value) -> Tokens {
+    Tokens {
+        input: num(u, "input_tokens"),
+        output: num(u, "output_tokens"),
+        reasoning: num(u, "reasoning_output_tokens"),
+        cache_creation: num(u, "cache_write_input_tokens"),
+        cache_read: num(u, "cached_input_tokens"),
+    }
+}
+
+fn codex_model_of(v: std.json.Value) -> Option<str> {
+    for key in ["model", "model_name"] {
+        if strv(v, key) is .Some(m) && m.trim().len > 0 { return .Some(m) }
+    }
+    if v.get_view("metadata") is .Some(m) {
+        if strv(m, "model") is .Some(model) && model.trim().len > 0 { return .Some(model) }
+    }
+    .None
+}
+
+fn codex_fallback_model(model: str, timestamp: str) -> Option<str> {
+    if model != "codex-auto-review" { return .None }
+    let d = if timestamp.len >= 10 { timestamp[0..10] } else { "" }
+    let rows: Vec<(str, str)> = [
+        ("2026-07-30", "gpt-5.6-luna"), ("2026-03-05", "gpt-5.4"),
+        ("2026-02-05", "gpt-5.3-codex"), ("2025-12-11", "gpt-5.2-codex"),
+        ("2025-11-13", "gpt-5.1-codex"), ("2025-09-15", "gpt-5-codex"),
+        ("2025-08-07", "gpt-5"),
+    ]
+    for (on, real) in rows {
+        if d.len > 0 && d >= on { return .Some(real.clone()) }
+    }
+    .Some("gpt-5")
+}
+
+fn codex_session_id(sessions: str, path: str) -> str {
+    if path.len > sessions.len && path.starts_with(sessions) {
+        let rel = path[sessions.len + 1..path.len].clone()
+        return stem(rel)
+    }
+    stem(path)
+}
+
+pub fn codex_entries() -> Vec<UsageEntry> needs { std.sys.Fs, std.sys.Env } {
+    let root = codex_dir()
+    let files = walk_files(root, ".jsonl", 8)
+    let out: Vec<UsageEntry> = []
+    for path in files {
+        let session = codex_session_id(root, path.clone())
+        let current_model: Option<str> = .None
+        let cwd: str = ""
+        let last_model: Option<str> = .None
+        let max_usage_ts: i64 = 0
+        let has_records = false
+        let legacy: Vec<UsageEntry> = []
+        for line in read_lines(path) {
+            if line.trim().len < 3 { continue }
+            let v = try { std.json.Value.parse(line.trim())? } catch { _ => continue }
+            let ty = strv(v, "type") ?? ""
+            let p = v.get_view("payload") ?? std.json.Value.Null
+            let pt = strv(p, "type") ?? ""
+            if ty == "token_usage_record" || ty == "compacted" || (ty == "event_msg" && pt == "token_count") {
+                if v.get_view("timestamp") is .Some(t) {
+                    if parse_ts(t) is .Some(ts) && ts > max_usage_ts { max_usage_ts = ts }
+                }
+            }
+            if ty == "session_meta" {
+                cwd = strv(p, "cwd") ?? ""
+            } else if ty == "turn_context" {
+                if codex_model_of(p) is .Some(m) { current_model = .Some(m) }
+            } else if ty == "token_usage_record" {
+                has_records = true
+                let .Some(rid) = strv(p, "response_id") else { continue }
+                let rid = rid.trim()
+                if rid.len == 0 { continue }
+                let usage_view = p.get_view("usage")
+                let tokens = if usage_view is .Some(u) { codex_usage(u) } else { Tokens {} }
+                if tokens.is_zero() { continue }
+                let tsv = strv(v, "timestamp") ?? ""
+                let .Some(tsv2) = v.get_view("timestamp") else { continue }
+                let ts = parse_ts(tsv2) ?? continue
+                let model: str = match codex_model_of(p) {
+                    .Some(m) => m.clone()
+                    .None => match current_model {
+                        .Some(m) => m.clone()
+                        .None => "gpt-5"
+                    }
+                }
+                if codex_model_of(p) is .Some(m) { current_model = .Some(m) }
+                let fallback = false
+                if codex_fallback_model(model, tsv) is .Some(real) {
+                    fallback = true
+                    model = real
+                }
+                last_model = .Some(model.clone())
+                out.push(UsageEntry {
+                    agent: "codex",
+                    timestamp_ms: ts,
+                    session_id: session.clone(),
+                    model,
+                    provider: "",
+                    tokens,
+                    cost_usd: .None,
+                    dedup_key: rid.clone(),
+                    total_override: if usage_view is .Some(u) && u.get_view("total_tokens") is .Some(t) { t.as_u64() } else { .None },
+                    is_fallback: fallback,
+                    project: cwd.clone(),
+                })
+            } else if ty == "event_msg" && pt == "token_count" {
+                let tokens = if p.get_view("info") is .Some(info) && info.get_view("last_token_usage") is .Some(u) { codex_usage(u) } else { Tokens {} }
+                if tokens.is_zero() { continue }
+                let .Some(tsv2) = v.get_view("timestamp") else { continue }
+                let ts = parse_ts(tsv2) ?? continue
+                let model: str = match codex_model_of(p) {
+                    .Some(m) => m.clone()
+                    .None => match current_model {
+                        .Some(m) => m.clone()
+                        .None => "gpt-5"
+                    }
+                }
+                last_model = .Some(model.clone())
+                let ord = num(v, "ordinal")
+                legacy.push(UsageEntry {
+                    agent: "codex",
+                    timestamp_ms: ts,
+                    session_id: session.clone(),
+                    model,
+                    provider: "",
+                    tokens,
+                    cost_usd: .None,
+                    dedup_key: "${session}:${ord}",
+                    total_override: if p.get_view("info") is .Some(info) && info.get_view("last_token_usage") is .Some(u) && u.get_view("total_tokens") is .Some(t) { t.as_u64() } else { .None },
+                    is_fallback: false,
+                    project: cwd.clone(),
+                })
+            }
+        }
+        if !has_records { for e in legacy { out.push(e.clone()) } }
+        if last_model is .Some(m) && max_usage_ts > 0 {
+            out.push(UsageEntry {
+                agent: "codex",
+                timestamp_ms: max_usage_ts,
+                session_id: session.clone(),
+                model: m,
+                provider: "",
+                tokens: Tokens {},
+                cost_usd: .None,
+                dedup_key: "${session}:lastact",
+                total_override: .Some(0),
+                is_fallback: false,
+                project: cwd,
+            })
+        }
+    }
+    out
+}
+
+fn grok_usage(u: std.json.Value) -> Tokens {
+    let input = num(u, "inputTokens")
+    let cr = std.num.min<u64>(num(u, "cachedReadTokens"), input)
+    let uncached = input - cr
+    let cc = std.num.min<u64>(num(u, "cacheCreationTokens"), uncached)
+    Tokens {
+        input: uncached - cc,
+        output: num(u, "outputTokens"),
+        reasoning: 0,
+        cache_creation: cc,
+        cache_read: cr,
+    }
+}
+
+fn grok_meta(updates: str) -> (str, str, str) needs { std.sys.Fs } {
+    let dir_name = basename(dirname(updates))
+    let project = basename(dirname(dirname(updates)))
+    let session = dir_name
+    let model = UNKNOWN_MODEL
+    let summary = std.path.join(dirname(updates), "summary.json")
+    let text = try { std.sys.Fs.read_text(summary)? } catch { _ => "" }
+    if text.len > 0 {
+        let v = try { std.json.Value.parse(text)? } catch { _ => std.json.Value.Null }
+        if v is .Object {
+            if v.get_view("info") is .Some(info) {
+                if strv(info, "id") is .Some(id) { session = id }
+                if strv(info, "cwd") is .Some(cwd) { project = cwd }
+            }
+            if strv(v, "gitRootDir") is .Some(root) && project.len == 0 { project = root }
+            if strv(v, "currentModelId") is .Some(m) { model = m }
+        }
+    }
+    (session, project, model)
+}
+
+pub fn grok_entries() -> Vec<UsageEntry> needs { std.sys.Fs, std.sys.Env } {
+    let out: Vec<UsageEntry> = []
+    let root = std.path.join(home_dir(), ".grok/sessions")
+    for path in walk_files(root, "updates.jsonl", 6) {
+        let (session_id, project, default_model) = grok_meta(path.clone())
+        let seen: Vec<str> = []
+        for line in read_lines(path) {
+            let v = try { std.json.Value.parse(line.trim())? } catch { _ => continue }
+            let .Some(params) = v.get_view("params") else { continue }
+            let .Some(upd) = params.get_view("update") else { continue }
+            if strv(upd, "sessionUpdate") != .Some("turn_completed") { continue }
+            let .Some(u) = upd.get_view("usage") else { continue }
+            if !(u is .Object) { continue }
+            let ts: i64 = 0
+            if params.get_view("_meta") is .Some(meta) {
+                if meta.get_view("agentTimestampMs") is .Some(t) {
+                    ts = match t.as_i64() { .Some(n) => n, .None => match t.as_f64() { .Some(f) => f.to_i64(), .None => 0 } }
+                }
+            }
+            if ts <= 0 && v.get_view("timestamp") is .Some(t) { ts = parse_ts(t) ?? 0 }
+            let event_id: Option<str> = if params.get_view("_meta") is .Some(meta) { strv(meta, "eventId") } else { .None }
+            let sess = strv(params, "sessionId") ?? session_id
+            let models: Vec<str> = []
+            if u.get_view("modelUsage") is .Some(mus) && mus is .Object {
+                match mus {
+                    .Object { keys, values } => { for i in 0..keys.len() { models.push(keys[i].clone()) } }
+                    _ => {}
+                }
+                models.sort()
+            } else {
+                models.push(default_model.clone())
+            }
+            for model in models {
+                let mu = if u.get_view("modelUsage") is .Some(mus) { mus.get_view(model) ?? u } else { u }
+                let tokens = grok_usage(mu)
+                if tokens.is_zero() { continue }
+                let key = match event_id {
+                    .Some(e) => "${e}|${model}"
+                    .None => "${sess}|${ts}|${model}|${tokens.input}|${tokens.output}|${tokens.cache_read}|${tokens.cache_creation}"
+                }
+                if seen.contains(key) { continue }
+                seen.push(key.clone())
+                let cost: Option<f64> = if fnum(mu, "costUsdTicks") is .Some(t) && t > 0.0 { .Some(t / 10_000_000_000.0) } else { .None }
+                out.push(UsageEntry {
+                    agent: "grok", timestamp_ms: ts, session_id: sess.clone(), model: model.clone(),
+                    provider: "", tokens, cost_usd: cost, dedup_key: key,
+                    total_override: .None, is_fallback: false, project: project.clone(),
+                })
+            }
+        }
+    }
+    out
+}
+
+fn list_items(v: std.json.Value) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = []
+    if v is .List {
+        match v {
+            .List { items } => { for i in 0..items.len() { out.push(items[i].clone()) } }
+            _ => {}
+        }
+    }
+    out
+}
+
+pub fn gemini_entries() -> Vec<UsageEntry> needs { std.sys.Fs, std.sys.Env } {
+    let out: Vec<UsageEntry> = []
+    let root = std.path.join(home_dir(), ".gemini")
+    let files: Vec<str> = []
+    for f in walk_files(root, ".json", 8) {
+        if basename(f) == "logs.json" || f.contains("/chats/") { files.push(f.clone()) }
+    }
+    for path in files {
+        let text = try { std.sys.Fs.read_text(path.clone())? } catch { _ => continue }
+        let v = try { std.json.Value.parse(text)? } catch { _ => continue }
+        let msgs: Vec<std.json.Value> = if v.get_view("messages") is .Some(m) { list_items(m) } else { list_items(v) }
+        let session = stem(path)
+        for m in msgs {
+                    let .Some(t) = m.get_view("tokens") else { continue }
+                    let tokens = Tokens {
+                        input: num(t, "input"),
+                        output: std.num.max<u64>(num(t, "output"), num(t, "tool")),
+                        reasoning: num(t, "thoughts"),
+                        cache_creation: 0,
+                        cache_read: num(t, "cached"),
+                    }
+                    if tokens.is_zero() { continue }
+                    let tsv = if m.get_view("timestamp") is .Some(x) { x } else if m.get_view("startTime") is .Some(x) { x } else { continue }
+                    let ts = parse_ts(tsv) ?? continue
+                    out.push(UsageEntry {
+                        agent: "gemini", timestamp_ms: ts, session_id: session.clone(),
+                        model: strv(m, "model") ?? UNKNOWN_MODEL, provider: "", tokens,
+                        cost_usd: .None, dedup_key: strv(m, "id") ?? "",
+                        total_override: .None, is_fallback: false, project: "",
+                    })
+        }
+    }
+    out
+}
+
+fn sum_num(v: std.json.Value, keys: Vec<str>) -> u64 {
+    let n: u64 = 0
+    for k in keys { n += num(v, k) }
+    n
+}
+
+pub fn generic_entries(id: str, dirs: Vec<str>) -> Vec<UsageEntry> needs { std.sys.Fs } {
+    let out: Vec<UsageEntry> = []
+    let files: Vec<str> = []
+    for d in dirs { for f in walk_files(d, ".jsonl", 8) { files.push(f.clone()) } }
+    files.sort()
+    for path in files {
+        let session = stem(path)
+        for line in read_lines(path) {
+            let v = try { std.json.Value.parse(line.trim())? } catch { _ => continue }
+            let u = match v.get_view("usage") {
+                .Some(x) => x
+                .None => match v.get_view("tokens") {
+                    .Some(x) => x
+                    .None => if v.get_view("message") is .Some(m) { m.get_view("usage") ?? continue } else { continue }
+                }
+            }
+            if !(u is .Object) { continue }
+            let tokens = Tokens {
+                input: sum_num(u, ["input_tokens", "inputTokens", "input", "prompt_tokens"]),
+                output: sum_num(u, ["output_tokens", "outputTokens", "output", "completion_tokens"]),
+                reasoning: sum_num(u, ["reasoning_tokens", "reasoningTokens", "reasoning"]),
+                cache_creation: sum_num(u, ["cache_creation_input_tokens", "cacheCreationTokens", "cache_write"]),
+                cache_read: sum_num(u, ["cache_read_input_tokens", "cachedReadTokens", "cached_input_tokens", "cache_read", "cached"]),
+            }
+            if tokens.is_zero() { continue }
+            let tsv = if v.get_view("timestamp") is .Some(x) { x } else if v.get_view("created_at") is .Some(x) { x } else if v.get_view("time") is .Some(x) { x } else { continue }
+            let ts = parse_ts(tsv) ?? continue
+            let model = if strv(v, "model") is .Some(m) { m } else if v.get_view("message") is .Some(msg) { strv(msg, "model") ?? UNKNOWN_MODEL } else { UNKNOWN_MODEL }
+            let cost: Option<f64> = match fnum(v, "costUSD") { .Some(c) => .Some(c), .None => match fnum(u, "cost") { .Some(c) => .Some(c), .None => fnum(u, "costUsd") } }
+            out.push(UsageEntry {
+                agent: id.clone(), timestamp_ms: ts,
+                session_id: strv(v, "session_id") ?? strv(v, "sessionId") ?? session,
+                model, provider: "", tokens, cost_usd: cost,
+                dedup_key: strv(v, "id") ?? strv(v, "requestId") ?? "",
+                total_override: .None, is_fallback: false, project: strv(v, "cwd") ?? "",
+            })
+        }
+    }
+    out
+}
