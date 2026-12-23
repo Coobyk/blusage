@@ -147,7 +147,7 @@ pub fn row_of(ctx: ReportCtx, period: str, a: Acc) -> Row {
     }
 
     let agents: Vec<AgentRow> = []
-    if ctx.merged {
+    if ctx.merged && ctx.by_agent {
         for ag in a.agents {
             let mr = ordered_model_rows(ctx, ag.models.clone(), ag.model_order.clone())
             let used: Vec<str> = []
@@ -214,9 +214,13 @@ fn period_key(kind: ReportKind, e: UsageEntry, ctx: ReportCtx) -> str {
 }
 
 pub fn period_rows(entries: Vec<UsageEntry>, kind: ReportKind, ctx: ReportCtx, pricing: Pricing) -> Vec<Row> {
+    let prices = PriceCache.from_entries(pricing, entries.view_of())
+    period_rows_with(entries, kind, ctx, prices)
+}
+
+pub fn period_rows_with(entries: Vec<UsageEntry>, kind: ReportKind, ctx: ReportCtx, prices: PriceCache) -> Vec<Row> {
     let keys: Vec<str> = []
     let accs: Vec<Acc> = []
-    let prices = PriceCache.from_entries(pricing, entries.view_of())
     let last_key: str = ""
     let last_idx: u64 = 0
     let last_day: i64 = -1
@@ -256,10 +260,14 @@ pub fn period_rows(entries: Vec<UsageEntry>, kind: ReportKind, ctx: ReportCtx, p
 }
 
 pub fn session_rows(entries: Vec<UsageEntry>, ctx: ReportCtx, pricing: Pricing) -> Vec<Row> {
+    let prices = PriceCache.from_entries(pricing, entries.view_of())
+    session_rows_with(entries, ctx, prices)
+}
+
+pub fn session_rows_with(entries: Vec<UsageEntry>, ctx: ReportCtx, prices: PriceCache) -> Vec<Row> {
     let keys: Vec<str> = []
     let agent_names: Vec<str> = []
     let accs: Vec<Acc> = []
-    let prices = PriceCache.from_entries(pricing, entries.view_of())
     for e in entries {
         let key = "${e.agent}|${e.session_id}"
         let idx = match find_index(keys.view_of(), key) { .Some(i) => i, .None => { keys.push(key.clone()); agent_names.push(e.agent.clone()); accs.push(Acc {}); keys.len() - 1 } }
@@ -304,10 +312,14 @@ fn strip_agent_prefix(key: str) -> str {
 
 pub fn billing_blocks(entries: Vec<UsageEntry>, hours: f64, now: i64, pricing: Pricing) -> Vec<Block> {
     let sorted = entries.clone()
+    let prices = PriceCache.from_entries(pricing, sorted.view_of())
+    billing_blocks_with(mut sorted, hours, now, prices)
+}
+
+pub fn billing_blocks_with(mut sorted: Vec<UsageEntry>, hours: f64, now: i64, prices: PriceCache) -> Vec<Block> {
     sorted.sort_by { a, b => a.timestamp_ms.cmp(b.timestamp_ms) }
     let span = (hours * 3_600_000.0).to_i64()
     let out: Vec<Block> = []
-    let prices = PriceCache.from_entries(pricing, sorted.view_of())
     for e in sorted {
         let need_new = if out.len() == 0 { true } else { e.timestamp_ms >= out[out.len() - 1].end_ms }
         if need_new {

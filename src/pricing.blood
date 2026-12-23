@@ -28,10 +28,20 @@ fn price_entry(key: str, price: Price, exact_only: bool) -> PriceEntry {
     PriceEntry { key: key.clone(), price, exact_only, norm: normalize(key) }
 }
 
+pub struct PriceIndex {
+    pub count: u64 = 0
+    pub by_key: Vec<(u64, u64)> = []
+    pub by_norm: Vec<(u64, u64)> = []
+}
+
+/// The catalog is kept as one encoded byte buffer plus per-table hash indexes;
+/// lookups decode only the entry they hit instead of materializing every
+/// PriceEntry on load.
 pub struct Pricing {
-    pub primary: Vec<PriceEntry> = []
-    pub models_dev: Vec<PriceEntry> = []
-    pub embedded: Vec<PriceEntry> = []
+    pub buf: Vec<u8> = []
+    pub primary: PriceIndex = PriceIndex {}
+    pub models_dev: PriceIndex = PriceIndex {}
+    pub embedded: PriceIndex = PriceIndex {}
 }
 
 fn price_json(v: std.json.Value) -> Option<Price> {
@@ -207,24 +217,24 @@ fn boundary(b: u8) -> bool {
     (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9')
 }
 
-fn contains_key(value: str, key: str) -> bool {
-    if key.len == 0 || key.len > value.len { return false }
+priv fn contains_bytes(hay: [u8], needle: [u8]) -> bool {
+    if needle.len == 0 || needle.len > hay.len { return false }
     let at: u64 = 0
-    while at + key.len <= value.len {
-        let found = try { std.text.find_from(value, key, at)? } catch { _ => return false }
-        let pre_ok = found == 0 || !boundary(value.byte(found - 1))
-        let end = found + key.len
-        let suf_ok = end == value.len || !boundary(value.byte(end))
+    while at + needle.len <= hay.len {
+        let found = std.bytes.find(hay, at, hay.len, needle)
+        if found + needle.len > hay.len { return false }
+        let pre_ok = found == 0 || !boundary(hay[found - 1])
+        let end = found + needle.len
+        let suf_ok = end == hay.len || !boundary(hay[end])
         if pre_ok && suf_ok { return true }
         at = found + 1
     }
     false
 }
 
-fn key_matches(candidate: PriceEntry, model: str, norm_model: str) -> bool {
-    contains_key(model, candidate.key) || contains_key(candidate.key, model) ||
-        contains_key(norm_model, candidate.norm) ||
-        contains_key(candidate.norm, norm_model)
+priv fn key_matches_bytes(k: [u8], n: [u8], model: [u8], norm_model: [u8]) -> bool {
+    contains_bytes(model, k) || contains_bytes(k, model) ||
+        contains_bytes(norm_model, n) || contains_bytes(n, norm_model)
 }
 
 fn alias(model: str) -> Option<str> {
@@ -236,32 +246,134 @@ fn alias(model: str) -> Option<str> {
     }
 }
 
-fn find_in(entries: [PriceEntry], model: str, norm_model: str, fuzzy: bool) -> Option<Price> {
-    for e in entries {
-        if e.key == model { return .Some(e.price) }
+priv fn hash_str(s: str) -> u64 {
+    let h: u64 = 0xcbf2_9ce4_8422_2325
+    for i in 0..s.len() {
+        h = std.u64.wrapping_mul(h ^ s.byte(i).to_u64(), 0x0000_0100_0000_01b3)
     }
-    for e in entries {
-        if e.norm == norm_model { return .Some(e.price) }
+    h
+}
+
+priv fn hash_bytes(b: [u8]) -> u64 {
+    let h: u64 = 0xcbf2_9ce4_8422_2325
+    for i in 0..b.len() {
+        h = std.u64.wrapping_mul(h ^ b[i].to_u64(), 0x0000_0100_0000_01b3)
     }
-    if alias(model) is .Some(real) {
-        for e in entries {
-            if e.key == real { return .Some(e.price) }
-        }
+    h
+}
+
+priv fn entry_key_bytes(buf: [u8], off: u64) -> [u8] from { buf } {
+    if off + 4 > buf.len() { return buf[0..0] }
+    let kl = std.bytes.load_u32_le(buf, off).to_u64()
+    let a = off + 4
+    if a + kl > buf.len() { return buf[0..0] }
+    buf[a..a + kl]
+}
+
+priv fn entry_norm_bytes(buf: [u8], off: u64) -> [u8] from { buf } {
+    if off + 4 > buf.len() { return buf[0..0] }
+    let kl = std.bytes.load_u32_le(buf, off).to_u64()
+    let ns = off + 4 + kl
+    if ns + 4 > buf.len() { return buf[0..0] }
+    let nl = std.bytes.load_u32_le(buf, ns).to_u64()
+    let a = ns + 4
+    if a + nl > buf.len() { return buf[0..0] }
+    buf[a..a + nl]
+}
+
+priv fn entry_flags_at(buf: [u8], off: u64) -> (u64, u64) {
+    if off + 4 > buf.len() { return (0, 0) }
+    let kl = std.bytes.load_u32_le(buf, off).to_u64()
+    let ns = off + 4 + kl
+    if ns + 4 > buf.len() { return (0, 0) }
+    let nl = std.bytes.load_u32_le(buf, ns).to_u64()
+    let p = ns + 4 + nl
+    (p, p + 33)
+}
+
+priv fn entry_price(buf: [u8], off: u64) -> Price {
+    let span = entry_flags_at(buf, off)
+    let p = span.0
+    if p + 33 > buf.len() { return Price {} }
+    let input = std.f64.from_bits(std.bytes.load_u64_le(buf, p))
+    let output = std.f64.from_bits(std.bytes.load_u64_le(buf, p + 8))
+    let cache_create = std.f64.from_bits(std.bytes.load_u64_le(buf, p + 16))
+    let cache_read = std.f64.from_bits(std.bytes.load_u64_le(buf, p + 24))
+    let flags = buf[p + 32]
+    let at = p + 33
+    let input_above: Option<f64> = .None
+    let output_above: Option<f64> = .None
+    let cache_create_above: Option<f64> = .None
+    let cache_read_above: Option<f64> = .None
+    let context_limit: Option<u64> = .None
+    let pos = at
+    if (flags & 2) != 0 && pos + 8 <= buf.len() { input_above = .Some(std.f64.from_bits(std.bytes.load_u64_le(buf, pos))); pos += 8 }
+    if (flags & 4) != 0 && pos + 8 <= buf.len() { output_above = .Some(std.f64.from_bits(std.bytes.load_u64_le(buf, pos))); pos += 8 }
+    if (flags & 8) != 0 && pos + 8 <= buf.len() { cache_create_above = .Some(std.f64.from_bits(std.bytes.load_u64_le(buf, pos))); pos += 8 }
+    if (flags & 16) != 0 && pos + 8 <= buf.len() { cache_read_above = .Some(std.f64.from_bits(std.bytes.load_u64_le(buf, pos))); pos += 8 }
+    if (flags & 32) != 0 && pos + 8 <= buf.len() { context_limit = .Some(std.bytes.load_u64_le(buf, pos)); pos += 8 }
+    Price { input, output, cache_create, cache_read, input_above, output_above, cache_create_above, cache_read_above, context_limit }
+}
+
+priv fn entry_exact_only(buf: [u8], off: u64) -> bool {
+    let span = entry_flags_at(buf, off)
+    let p = span.0
+    if p + 33 > buf.len() { return false }
+    (buf[p + 32] & 1) != 0
+}
+
+priv fn bytes_eq_str(b: [u8], s: str) -> bool {
+    if b.len() != s.len() { return false }
+    for i in 0..b.len() {
+        if b[i] != s.byte(i) { return false }
     }
-    if !fuzzy { return .None }
+    true
+}
+
+priv fn index_lower(arr: [(u64, u64)], h: u64) -> u64 {
+    let lo: u64 = 0
+    let hi = arr.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if arr[mid].0 < h { lo = mid + 1 } else { hi = mid }
+    }
+    lo
+}
+
+priv fn index_lookup(idx: PriceIndex, buf: [u8], h: u64, want: str, use_norm: bool) -> Option<Price> {
+    let arr = if use_norm { idx.by_norm.view_of() } else { idx.by_key.view_of() }
+    let i = index_lower(arr, h)
+    let j: u64 = i
+    while j < arr.len() && arr[j].0 == h {
+        let off = arr[j].1
+        let key = if use_norm { entry_norm_bytes(buf, off) } else { entry_key_bytes(buf, off) }
+        if bytes_eq_str(key, want) { return .Some(entry_price(buf, off)) }
+        j += 1
+    }
+    .None
+}
+
+priv fn index_fuzzy(idx: PriceIndex, buf: [u8], model_b: [u8], norm_b: [u8]) -> Option<Price> {
     let best: Option<Price> = .None
     let best_len: u64 = 0
-    for e in entries {
-        if e.exact_only { continue }
-        if key_matches(e, model, norm_model) && e.key.len >= best_len {
-            best = .Some(e.price)
-            best_len = e.key.len
+    let arr = idx.by_key.view_of()
+    let i: u64 = 0
+    while i < arr.len() {
+        let off = arr[i].1
+        if !entry_exact_only(buf, off) {
+            let k = entry_key_bytes(buf, off)
+            let n = entry_norm_bytes(buf, off)
+            if key_matches_bytes(k, n, model_b, norm_b) && k.len >= best_len {
+                best = .Some(entry_price(buf, off))
+                best_len = k.len
+            }
         }
+        i += 1
     }
     best
 }
 
-const PRICING_CACHE_VERSION: u64 = 4
+const PRICING_CACHE_VERSION: u64 = 6
 
 fn pricing_cache_path() -> str needs { std.sys.Env } {
     std.path.join(xdg_cache(), "pricing-cache.txt")
@@ -326,120 +438,169 @@ fn write_price_entry(mut out: Vec<u8>, e: PriceEntry) {
     if e.price.context_limit is .Some(v) { out.push_u64_le(v) }
 }
 
-priv fn read_price_entries(buf: [u8], at0: u64, count: u64, mut out: Vec<PriceEntry>) -> Option<u64> {
+priv fn build_pairs(blob: [u8], offsets: Vec<u64>, use_norm: bool) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = []
+    for off in offsets {
+        let s = if use_norm { entry_norm_bytes(blob, off) } else { entry_key_bytes(blob, off) }
+        out.push((hash_bytes(s), off))
+    }
+    out.sort_by { a, b => a.0.cmp(b.0) }
+    out
+}
+
+/// Payload used for the on-disk cache: header line, index offset, table counts,
+/// the entry blob, then the two hash indexes per table.
+fn encode_pricing(primary: Vec<PriceEntry>, models_dev: Vec<PriceEntry>, embedded: Vec<PriceEntry>) -> Pricing {
+    let blob: Vec<u8> = []
+    let off_p: Vec<u64> = []
+    let off_m: Vec<u64> = []
+    let off_e: Vec<u64> = []
+    for e in primary { off_p.push(blob.len()); write_price_entry(mut blob, e) }
+    for e in models_dev { off_m.push(blob.len()); write_price_entry(mut blob, e) }
+    for e in embedded { off_e.push(blob.len()); write_price_entry(mut blob, e) }
+    PriceIndex { count: 0, by_key: [], by_norm: [] }
+    let p = PriceIndex { count: off_p.len(), by_key: build_pairs(blob.view_of(), off_p.clone(), false), by_norm: build_pairs(blob.view_of(), off_p, true) }
+    let m = PriceIndex { count: off_m.len(), by_key: build_pairs(blob.view_of(), off_m.clone(), false), by_norm: build_pairs(blob.view_of(), off_m, true) }
+    let e = PriceIndex { count: off_e.len(), by_key: build_pairs(blob.view_of(), off_e.clone(), false), by_norm: build_pairs(blob.view_of(), off_e, true) }
+    Pricing { buf: blob, primary: p, models_dev: m, embedded: e }
+}
+
+priv fn read_pairs(buf: [u8], at0: u64, n: u64, mut out: Vec<(u64, u64)>) -> Option<u64> {
     let at = at0
     let i: u64 = 0
-    while i < count {
-        if at + 4 > buf.len() { return .None }
-        let kl = std.bytes.load_u32_le(buf, at).to_u64()
-        at += 4
-        if at + kl > buf.len() { return .None }
-        let key = try { std.text.from_utf8_slice(buf[at..at + kl])? } catch { _ => return .None }
-        at += kl
-        if at + 4 > buf.len() { return .None }
-        let nl = std.bytes.load_u32_le(buf, at).to_u64()
-        at += 4
-        if at + nl > buf.len() { return .None }
-        let norm = try { std.text.from_utf8_slice(buf[at..at + nl])? } catch { _ => return .None }
-        at += nl
-        if at + 33 > buf.len() { return .None }
-        let input = std.f64.from_bits(std.bytes.load_u64_le(buf, at))
-        let output = std.f64.from_bits(std.bytes.load_u64_le(buf, at + 8))
-        let cache_create = std.f64.from_bits(std.bytes.load_u64_le(buf, at + 16))
-        let cache_read = std.f64.from_bits(std.bytes.load_u64_le(buf, at + 24))
-        let flags = buf[at + 32]
-        at += 33
-        let input_above: Option<f64> = .None
-        let output_above: Option<f64> = .None
-        let cache_create_above: Option<f64> = .None
-        let cache_read_above: Option<f64> = .None
-        let context_limit: Option<u64> = .None
-        if (flags & 2) != 0 { input_above = .Some(std.f64.from_bits(std.bytes.load_u64_le(buf, at))); at += 8 }
-        if (flags & 4) != 0 { output_above = .Some(std.f64.from_bits(std.bytes.load_u64_le(buf, at))); at += 8 }
-        if (flags & 8) != 0 { cache_create_above = .Some(std.f64.from_bits(std.bytes.load_u64_le(buf, at))); at += 8 }
-        if (flags & 16) != 0 { cache_read_above = .Some(std.f64.from_bits(std.bytes.load_u64_le(buf, at))); at += 8 }
-        if (flags & 32) != 0 { context_limit = .Some(std.bytes.load_u64_le(buf, at)); at += 8 }
-        out.push(PriceEntry {
-            key,
-            price: Price {
-                input, output, cache_create, cache_read,
-                input_above, output_above, cache_create_above, cache_read_above, context_limit,
-            },
-            exact_only: (flags & 1) != 0,
-            norm,
-        })
+    while i < n {
+        if at + 16 > buf.len() { return .None }
+        let h = std.bytes.load_u64_le(buf, at)
+        let off = std.bytes.load_u64_le(buf, at + 8)
+        out.push((h, off))
+        at += 16
         i += 1
     }
     .Some(at)
 }
 
-fn load_price_cache(mut p: Pricing, header: str) -> bool needs { std.sys.Fs, std.sys.Env } {
-    let buf = try { std.sys.Fs.read(pricing_cache_path())? } catch { _ => return false }
+priv fn read_index_table(buf: [u8], pos0: u64, n: u64) -> Option<(PriceIndex, u64)> {
+    let by_key: Vec<(u64, u64)> = []
+    let by_norm: Vec<(u64, u64)> = []
+    let .Some(p1) = read_pairs(buf, pos0, n, mut by_key) else { return .None }
+    let .Some(p2) = read_pairs(buf, p1, n, mut by_norm) else { return .None }
+    let idx = PriceIndex { count: n, by_key, by_norm }
+    .Some((idx, p2))
+}
+
+fn load_price_cache(header: str) -> Option<Pricing> needs { std.sys.Fs, std.sys.Env } {
+    let buf = try { std.sys.Fs.read(pricing_cache_path())? } catch { _ => return .None }
     let nl: u64 = 0
     while nl < buf.len() && buf[nl] != '\n' { nl += 1 }
-    if nl >= buf.len() { return false }
-    let head = try { std.text.from_utf8_slice(buf.view_range(0, nl))? } catch { _ => return false }
-    if head != header { return false }
+    if nl >= buf.len() { return .None }
+    let head = try { std.text.from_utf8_slice(buf.view_range(0, nl))? } catch { _ => return .None }
+    if head != header { return .None }
     let at = nl + 1
-    if at + 24 > buf.len() { return false }
-    let n1 = std.bytes.load_u64_le(buf.view_of(), at)
-    let n2 = std.bytes.load_u64_le(buf.view_of(), at + 8)
-    let n3 = std.bytes.load_u64_le(buf.view_of(), at + 16)
-    let start = at + 24
-    let .Some(after1) = read_price_entries(buf.view_of(), start, n1, mut p.primary) else { return false }
-    let .Some(after2) = read_price_entries(buf.view_of(), after1, n2, mut p.models_dev) else { return false }
-    let .Some(_) = read_price_entries(buf.view_of(), after2, n3, mut p.embedded) else { return false }
-    !p.primary.is_empty()
+    if at + 32 > buf.len() { return .None }
+    let index_off = std.bytes.load_u64_le(buf.view_of(), at)
+    let n1 = std.bytes.load_u64_le(buf.view_of(), at + 8)
+    let n2 = std.bytes.load_u64_le(buf.view_of(), at + 16)
+    let n3 = std.bytes.load_u64_le(buf.view_of(), at + 24)
+    if index_off > buf.len() { return .None }
+    let .Some((idx1, p1)) = read_index_table(buf.view_of(), index_off, n1) else { return .None }
+    let .Some((idx2, p2)) = read_index_table(buf.view_of(), p1, n2) else { return .None }
+    let .Some((idx3, _)) = read_index_table(buf.view_of(), p2, n3) else { return .None }
+    if idx1.count == 0 { return .None }
+    .Some(Pricing { buf, primary: idx1, models_dev: idx2, embedded: idx3 })
 }
 
 fn save_price_cache(p: Pricing, header: str) needs { std.sys.Fs, std.sys.Env } {
-    let out: Vec<u8> = []
-    out.push_str(header)
-    out.push_byte('\n')
-    out.push_u64_le(p.primary.len())
-    out.push_u64_le(p.models_dev.len())
-    out.push_u64_le(p.embedded.len())
-    for e in p.primary { write_price_entry(mut out, e) }
-    for e in p.models_dev { write_price_entry(mut out, e) }
-    for e in p.embedded { write_price_entry(mut out, e) }
+    let head_size = header.len() + 1 + 32
+    let index_off = head_size + p.buf.len()
+    let n1 = p.primary.count
+    let n2 = p.models_dev.count
+    let n3 = p.embedded.count
+    let total = index_off + (n1 + n2 + n3) * 32
+    let out = Vec.zeroed_u8(total)
+    out.copy_from_str(0, header, 0, header.len())
+    std.bytes.set_byte(mut out, header.len(), '\n')
+    out.put_u64_le(header.len() + 1, index_off)
+    out.put_u64_le(header.len() + 9, n1)
+    out.put_u64_le(header.len() + 17, n2)
+    out.put_u64_le(header.len() + 25, n3)
+    out.copy_from_slice(head_size, p.buf.view_of(), 0, p.buf.len())
+    let pos = index_off
+    let pos = write_index(mut out, pos, p.primary, head_size)
+    let pos = write_index(mut out, pos, p.models_dev, head_size)
+    let _ = write_index(mut out, pos, p.embedded, head_size)
     try { std.sys.Fs.make_dir_all(xdg_cache())? } catch { _ => () }
     try { std.sys.Fs.write(pricing_cache_path(), out)? } catch { _ => () }
+}
+
+/// Rewrites one table's pairs with the blob base added to every offset.
+priv fn write_index(mut buf: Vec<u8>, at0: u64, idx: PriceIndex, base: u64) -> u64 {
+    let at = at0
+    for pair in idx.by_key {
+        buf.put_u64_le(at, pair.0)
+        buf.put_u64_le(at + 8, pair.1 + base)
+        at += 16
+    }
+    for pair in idx.by_norm {
+        buf.put_u64_le(at, pair.0)
+        buf.put_u64_le(at + 8, pair.1 + base)
+        at += 16
+    }
+    at
 }
 
 /// Load the pricing catalog. The parsed catalog is cached on disk keyed by the
 /// source files' size and mtime, so only the first run pays for JSON parsing.
 pub fn Pricing.load(offline: bool) -> Pricing needs { std.sys.Fs, std.sys.Env } {
-    let p = Pricing {}
     let cache = xdg_cache()
     let lit_path = std.path.join(cache, "litellm_prices.json")
     let md_path = std.path.join(cache, "modelsdev_prices.json")
     let (lit_len, lit_ns) = file_sig(lit_path)
     let (md_len, md_ns) = file_sig(md_path)
     let header = "${PRICING_CACHE_VERSION} ${lit_len} ${lit_ns} ${md_len} ${md_ns} ${LITELLM_JSON.len()} ${MODELS_DEV_JSON.len()}"
-    if load_price_cache(mut p, header) { return p }
+    if load_price_cache(header) is .Some(p) { return p }
     let lit_live = try { std.sys.Fs.read_text(lit_path)? } catch { _ => "" }
-    p.primary = if lit_live.len > 0 { parse_litellm(lit_live) } else { parse_litellm(LITELLM_JSON) }
+    let primary = if lit_live.len > 0 { parse_litellm(lit_live) } else { parse_litellm(LITELLM_JSON) }
     let md_live = try { std.sys.Fs.read_text(md_path)? } catch { _ => "" }
-    if md_live.len > 0 { p.models_dev = parse_models_dev(md_live) } else { p.embedded = parse_models_dev(MODELS_DEV_JSON) }
+    let models_dev: Vec<PriceEntry> = if md_live.len > 0 { parse_models_dev(md_live) } else { [] }
+    let embedded: Vec<PriceEntry> = if md_live.len > 0 { [] } else { parse_models_dev(MODELS_DEV_JSON) }
     let bs = builtins()
     for i in 0..bs.len() {
         let b = bs[i]
         let exists = false
-        for e in p.primary { if e.key == b.key { exists = true } }
-        if !exists { p.primary.push(price_entry(b.key, b.price, false)) }
+        for e in primary.view_of() { if e.key == b.key { exists = true } }
+        if !exists { primary.push(price_entry(b.key, b.price, false)) }
     }
+    let p = encode_pricing(primary, models_dev, embedded)
     save_price_cache(p, header)
     p
 }
 
+pub fn Pricing.from_entries(primary: Vec<PriceEntry>, models_dev: Vec<PriceEntry>, embedded: Vec<PriceEntry>) -> Pricing {
+    encode_pricing(primary, models_dev, embedded)
+}
+
 pub fn Pricing.find(p: Pricing, model: str) -> Option<Price> {
     let norm_model = normalize(model)
-    for table in [p.primary.view_of(), p.models_dev.view_of(), p.embedded.view_of()] {
-        if find_in(table, model, norm_model, false) is .Some(price) { return .Some(price) }
+    let buf = p.buf.view_of()
+    let h_key = hash_str(model)
+    let h_norm = hash_str(norm_model)
+    if index_lookup(p.primary, buf, h_key, model, false) is .Some(price) { return .Some(price) }
+    if index_lookup(p.models_dev, buf, h_key, model, false) is .Some(price) { return .Some(price) }
+    if index_lookup(p.embedded, buf, h_key, model, false) is .Some(price) { return .Some(price) }
+    if index_lookup(p.primary, buf, h_norm, norm_model, true) is .Some(price) { return .Some(price) }
+    if index_lookup(p.models_dev, buf, h_norm, norm_model, true) is .Some(price) { return .Some(price) }
+    if index_lookup(p.embedded, buf, h_norm, norm_model, true) is .Some(price) { return .Some(price) }
+    if alias(model) is .Some(real) {
+        let h = hash_str(real)
+        if index_lookup(p.primary, buf, h, real, false) is .Some(price) { return .Some(price) }
+        if index_lookup(p.models_dev, buf, h, real, false) is .Some(price) { return .Some(price) }
+        if index_lookup(p.embedded, buf, h, real, false) is .Some(price) { return .Some(price) }
     }
-    for table in [p.embedded.view_of(), p.models_dev.view_of(), p.primary.view_of()] {
-        if find_in(table, model, norm_model, true) is .Some(price) { return .Some(price) }
-    }
+    let model_b = std.bytes.of_str(model)
+    let norm_b = std.bytes.of_str(norm_model)
+    if index_fuzzy(p.embedded, buf, model_b.view_of(), norm_b.view_of()) is .Some(price) { return .Some(price) }
+    if index_fuzzy(p.models_dev, buf, model_b.view_of(), norm_b.view_of()) is .Some(price) { return .Some(price) }
+    if index_fuzzy(p.primary, buf, model_b.view_of(), norm_b.view_of()) is .Some(price) { return .Some(price) }
     .None
 }
 
@@ -529,7 +690,7 @@ test "compressed LiteLLM keys are read per token" {
 }
 
 test "codex cached input is not billed twice" {
-    let p = Pricing { primary: [price_entry("m", Price { input: 1e-6, output: 2e-6, cache_read: 1e-7 }, false)] }
+    let p = Pricing.from_entries([price_entry("m", Price { input: 1e-6, output: 2e-6, cache_read: 1e-7 }, false)], [], [])
     let e = UsageEntry {
         agent: "codex", timestamp_ms: 0, session_id: "", model: "m", provider: "",
         tokens: Tokens { input: 1000, output: 100, cache_read: 500 }, cost_usd: .None,
@@ -539,17 +700,16 @@ test "codex cached input is not billed twice" {
     assert cost > 0.0007499 && cost < 0.0007501
 }
 
-test "price cache entries round-trip" {
+test "price index resolves entries" {
     let e = price_entry("m", Price { input: 1e-6, output: 2e-6, cache_read: 1e-7, input_above: .Some(3e-6), context_limit: .Some(200000) }, true)
-    let buf: Vec<u8> = []
-    write_price_entry(mut buf, e)
-    let back: Vec<PriceEntry> = []
-    let .Some(_) = read_price_entries(buf.view_of(), 0, 1, mut back) else { assert false }
-    assert back.len() == 1
-    assert back[0].key == "m"
-    assert std.f64.to_bits(back[0].price.input) == std.f64.to_bits(1e-6)
-    assert back[0].price.input_above is .Some(_)
-    assert back[0].price.context_limit == .Some(200000)
-    assert back[0].exact_only
-    assert back[0].norm == normalize("m")
+    let p = Pricing.from_entries([e], [], [])
+    match Pricing.find(p, "m") {
+        .Some(price) => {
+            assert std.f64.to_bits(price.input) == std.f64.to_bits(1e-6)
+            assert price.input_above is .Some(_)
+            assert price.context_limit == .Some(200000)
+        }
+        .None => assert false
+    }
+    assert Pricing.find(p, "other") is .None
 }

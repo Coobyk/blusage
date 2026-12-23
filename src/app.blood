@@ -50,8 +50,9 @@ pub fn run_report(kind: ReportKind, opts: ReportOptions, agent: Option<str>) -> 
     let rendered: str = if opts.json {
         let obj = std.json.object()
         let totals = Totals {}
+        let prices = PriceCache.from_entries(pricing, entries.view_of())
         for sec in sections {
-            let rows = if sec is .Session { session_rows(entries.clone(), ctx, pricing.clone()) } else { period_rows(entries.clone(), sec, ctx, pricing.clone()) }
+            let rows = if sec is .Session { session_rows_with(entries.clone(), ctx, prices.clone()) } else { period_rows_with(entries.clone(), sec, ctx, prices.clone()) }
             if sec == kind { totals = totals_of(rows.clone()) }
             let key = if !ctx.merged && sec is .Session { "sessions" } else { ReportKind.name(sec) }
             obj.push(key, std.json.Value.parse(rows_json(rows, sec, ctx.merged, ctx)) ?? .Null)
@@ -64,8 +65,9 @@ pub fn run_report(kind: ReportKind, opts: ReportOptions, agent: Option<str>) -> 
         report_table(rows, kind, ctx, detected)
     } else {
         let text: str = ""
+        let prices = PriceCache.from_entries(pricing, entries.view_of())
         for sec in sections {
-            let rows = if sec is .Session { session_rows(entries.clone(), ctx, pricing.clone()) } else { period_rows(entries.clone(), sec, ctx, pricing.clone()) }
+            let rows = if sec is .Session { session_rows_with(entries.clone(), ctx, prices.clone()) } else { period_rows_with(entries.clone(), sec, ctx, prices.clone()) }
             text.push(report_table(rows, sec, ctx, detected.clone()))
             text.push("\n")
         }
@@ -90,7 +92,7 @@ pub fn run_blocks(opts: ReportOptions, agent: Option<str>) -> u8 needs { std.sys
     let entries = apply_filters(move entries, opts.clone(), ctx, .Daily)
     let length = if opts.session_length > 0.0 { opts.session_length } else { DEFAULT_SESSION_HOURS }
     let now = now_ms()
-    let all = billing_blocks(entries, length, now, pricing.clone())
+    let all = billing_blocks(entries, length, now, pricing)
     let selected: Vec<Block> = []
     for b in all {
         if opts.active && !b.is_active { continue }
