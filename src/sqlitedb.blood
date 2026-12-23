@@ -322,10 +322,32 @@ priv fn read_cell_where(db: SqlDb, page: [u8], cell: u64, mask: u64, pred_col: u
 pub fn SqlDb.scan_mask(db: SqlDb, root: u64, mask: u64, f: (move SqlRow) -> ()) needs { std.sys.Fs } {
     let stack: Vec<u64> = []
     stack.push(root)
+    let win: Vec<u8> = []
+    let win_pg: u64 = 0
+    let win_n: u64 = 0
     while stack.len() > 0 {
         let pg = try { stack.pop()? } catch { _ => break }
         if pg == 0 { continue }
-        let page = page_data(db, pg)
+        let page = if db.wal_index.is_empty() && db.page_size > 0 {
+            if !(win_n > 0 && pg >= win_pg && pg < win_pg + win_n) {
+                let off = (pg - 1) * db.page_size
+                let total = db.file_len / db.page_size
+                let left = if total > pg - 1 { total - (pg - 1) } else { 1 }
+                let n = std.num.min<u64>(32, left)
+                let got = read_file_at(db.fd, off, n * db.page_size)
+                win = got
+                win_pg = pg
+                win_n = n
+            }
+            let b = Vec.zeroed_u8(db.page_size)
+            let rel = (pg - win_pg) * db.page_size
+            if rel + db.page_size <= win.len() {
+                b.copy_from_slice(0, win.view_of(), rel, db.page_size)
+            }
+            b
+        } else {
+            page_data(db, pg)
+        }
         let hdr: u64 = if pg == 1 { 100 } else { 0 }
         if hdr + 8 > page.len() { continue }
         let ptype = page[hdr]

@@ -261,7 +261,7 @@ fn find_in(entries: [PriceEntry], model: str, norm_model: str, fuzzy: bool) -> O
     best
 }
 
-const PRICING_CACHE_VERSION: u64 = 3
+const PRICING_CACHE_VERSION: u64 = 4
 
 fn pricing_cache_path() -> str needs { std.sys.Env } {
     std.path.join(xdg_cache(), "pricing-cache.txt")
@@ -420,8 +420,7 @@ pub fn Pricing.load(offline: bool) -> Pricing needs { std.sys.Fs, std.sys.Env } 
     let lit_live = try { std.sys.Fs.read_text(lit_path)? } catch { _ => "" }
     p.primary = if lit_live.len > 0 { parse_litellm(lit_live) } else { parse_litellm(LITELLM_JSON) }
     let md_live = try { std.sys.Fs.read_text(md_path)? } catch { _ => "" }
-    if md_live.len > 0 { p.models_dev = parse_models_dev(md_live) }
-    p.embedded = parse_models_dev(MODELS_DEV_JSON)
+    if md_live.len > 0 { p.models_dev = parse_models_dev(md_live) } else { p.embedded = parse_models_dev(MODELS_DEV_JSON) }
     let bs = builtins()
     for i in 0..bs.len() {
         let b = bs[i]

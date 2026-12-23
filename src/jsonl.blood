@@ -198,8 +198,12 @@ pub fn claude_entries() -> Vec<UsageEntry> needs { std.sys.Fs, std.sys.Env } {
         let project = basename(dirname(path))
         let session = stem(path)
         for line in read_lines(path) {
-            if line.trim().len < 3 { continue }
-            let v = try { std.json.Value.parse(line.trim())? } catch { _ => continue }
+            let trimmed = line.trim()
+            if trimmed.len < 3 { continue }
+            if !(trimmed.contains("token_usage_record") || trimmed.contains("compacted") ||
+                 trimmed.contains("event_msg") || trimmed.contains("session_meta") ||
+                 trimmed.contains("turn_context")) { continue }
+            let v = try { std.json.Value.parse(trimmed)? } catch { _ => continue }
             if claude_entry(v, project.clone(), session.clone()) is .Some(e) { out.push(e) }
         }
     }
