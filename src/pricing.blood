@@ -189,18 +189,18 @@ fn builtins() -> Vec<PriceEntry> {
 }
 
 pub fn normalize(model: str) -> str {
-    let out: str = ""
+    let bytes: Vec<u8> = []
     for c in model.chars() {
         let b = c.to_u8()
         if b >= 'A' && b <= 'Z' {
-            out.push("${b - 'A' + 'a'}")
+            bytes.push_byte(b + 32)
         } else if b == '.' || b == '@' {
-            out.push("-")
+            bytes.push_byte('-')
         } else {
-            out.push("${b}")
+            bytes.push_byte(b)
         }
     }
-    out
+    try { bytes.to_str()? } catch { _ => "" }
 }
 
 fn boundary(b: u8) -> bool {
@@ -263,12 +263,122 @@ fn find_in(entries: [PriceEntry], model: str, norm_model: str, fuzzy: bool) -> O
     best
 }
 
+const PRICING_CACHE_VERSION: u64 = 1
+
+fn pricing_cache_path() -> str needs { std.sys.Env } {
+    std.path.join(xdg_cache(), "pricing-cache.txt")
+}
+
+fn file_sig(path: str) -> (u64, i64) needs { std.sys.Fs } {
+    let st = try { std.sys.Fs.stat(path)? } catch { _ => return (0, 0) }
+    (st.len, st.modified.ns)
+}
+
+fn opt_f64_bits(v: Option<f64>) -> str {
+    match v {
+        .Some(x) => "${std.f64.to_bits(x)}"
+        .None => "-"
+    }
+}
+
+fn opt_u64_text(v: Option<u64>) -> str {
+    match v {
+        .Some(x) => "${x}"
+        .None => "-"
+    }
+}
+
+fn bits_value(s: str) -> f64 {
+    std.f64.from_bits(std.num.parse_u64(s) ?? 0)
+}
+
+fn bits_opt(s: str) -> Option<f64> {
+    if s == "-" { return .None }
+    let n = try { std.num.parse_u64(s)? } catch { _ => return .None }
+    .Some(std.f64.from_bits(n))
+}
+
+fn u64_opt(s: str) -> Option<u64> {
+    if s == "-" { return .None }
+    let n = try { std.num.parse_u64(s)? } catch { _ => return .None }
+    .Some(n)
+}
+
+fn append_price_entry(mut out: str, e: PriceEntry) {
+    out.push("${e.key}\t${std.f64.to_bits(e.price.input)}\t${std.f64.to_bits(e.price.output)}\t${std.f64.to_bits(e.price.cache_create)}\t${std.f64.to_bits(e.price.cache_read)}\t${opt_f64_bits(e.price.input_above)}\t${opt_f64_bits(e.price.output_above)}\t${opt_f64_bits(e.price.cache_create_above)}\t${opt_f64_bits(e.price.cache_read_above)}\t${opt_u64_text(e.price.context_limit)}\t${if e.exact_only { "1" } else { "0" }}\n")
+}
+
+fn parse_price_entry(line: str) -> Option<PriceEntry> {
+    let fields: Vec<str> = []
+    for part in line.split("\t") { fields.push(part.clone()) }
+    if fields.len() < 11 { return .None }
+    let price = Price {
+        input: bits_value(fields[1]),
+        output: bits_value(fields[2]),
+        cache_create: bits_value(fields[3]),
+        cache_read: bits_value(fields[4]),
+        input_above: bits_opt(fields[5]),
+        output_above: bits_opt(fields[6]),
+        cache_create_above: bits_opt(fields[7]),
+        cache_read_above: bits_opt(fields[8]),
+        context_limit: u64_opt(fields[9]),
+    }
+    .Some(PriceEntry { key: fields[0].clone(), price, exact_only: fields[10] == "1", norm: normalize(fields[0]) })
+}
+
+fn load_price_cache(mut p: Pricing, header: str) -> bool needs { std.sys.Fs, std.sys.Env } {
+    let text = try { std.sys.Fs.read_text(pricing_cache_path())? } catch { _ => return false }
+    let first = true
+    let section: u8 = 0
+    for line in text.split("\n") {
+        if first {
+            if line != header { return false }
+            first = false
+            continue
+        }
+        if line.len() == 0 { continue }
+        if line == "P" { section = 1; continue }
+        if line == "M" { section = 2; continue }
+        if line == "E" { section = 3; continue }
+        let .Some(e) = parse_price_entry(line) else { return false }
+        if section == 1 {
+            p.primary.push(e)
+        } else if section == 2 {
+            p.models_dev.push(e)
+        } else {
+            p.embedded.push(e)
+        }
+    }
+    section == 3 && !p.primary.is_empty()
+}
+
+fn save_price_cache(p: Pricing, header: str) needs { std.sys.Fs, std.sys.Env } {
+    let out: str = "${header}\nP\n"
+    for e in p.primary { append_price_entry(mut out, e) }
+    out.push("M\n")
+    for e in p.models_dev { append_price_entry(mut out, e) }
+    out.push("E\n")
+    for e in p.embedded { append_price_entry(mut out, e) }
+    try { std.sys.Fs.make_dir_all(xdg_cache())? } catch { _ => () }
+    let bytes = Vec.zeroed_u8(out.len())
+    bytes.copy_from_str(0, out, 0, out.len())
+    try { std.sys.Fs.write(pricing_cache_path(), bytes)? } catch { _ => () }
+}
+
+/// Load the pricing catalog. The parsed catalog is cached on disk keyed by the
+/// source files' size and mtime, so only the first run pays for JSON parsing.
 pub fn Pricing.load(offline: bool) -> Pricing needs { std.sys.Fs, std.sys.Env } {
     let p = Pricing {}
     let cache = xdg_cache()
-    let lit_live = try { std.sys.Fs.read_text(std.path.join(cache, "litellm_prices.json"))? } catch { _ => "" }
+    let lit_path = std.path.join(cache, "litellm_prices.json")
+    let md_path = std.path.join(cache, "modelsdev_prices.json")
+    let (lit_len, lit_ns) = file_sig(lit_path)
+    let (md_len, md_ns) = file_sig(md_path)
+    let header = "${PRICING_CACHE_VERSION} ${lit_len} ${lit_ns} ${md_len} ${md_ns} ${LITELLM_JSON.len()} ${MODELS_DEV_JSON.len()}"
+    if load_price_cache(mut p, header) { return p }
+    let lit_live = try { std.sys.Fs.read_text(lit_path)? } catch { _ => "" }
     p.primary = if lit_live.len > 0 { parse_litellm(lit_live) } else { parse_litellm(LITELLM_JSON) }
-    let md_live = try { std.sys.Fs.read_text(std.path.join(cache, "modelsdev_prices.json"))? } catch { _ => "" }
+    let md_live = try { std.sys.Fs.read_text(md_path)? } catch { _ => "" }
     if md_live.len > 0 { p.models_dev = parse_models_dev(md_live) }
     p.embedded = parse_models_dev(MODELS_DEV_JSON)
     let bs = builtins()
@@ -278,6 +388,7 @@ pub fn Pricing.load(offline: bool) -> Pricing needs { std.sys.Fs, std.sys.Env } 
         for e in p.primary { if e.key == b.key { exists = true } }
         if !exists { p.primary.push(price_entry(b.key, b.price, false)) }
     }
+    save_price_cache(p, header)
     p
 }
 
@@ -386,4 +497,21 @@ test "codex cached input is not billed twice" {
     }
     let cost = Pricing.entry_cost(p, e) ?? 0.0
     assert cost > 0.0007499 && cost < 0.0007501
+}
+
+test "price cache lines round-trip" {
+    let e = price_entry("m", Price { input: 1e-6, output: 2e-6, cache_read: 1e-7, input_above: .Some(3e-6), context_limit: .Some(200000) }, true)
+    let line: str = ""
+    append_price_entry(mut line, e)
+    match parse_price_entry(line.trim()) {
+        .Some(back) => {
+            assert back.key == "m"
+            assert std.f64.to_bits(back.price.input) == std.f64.to_bits(1e-6)
+            assert back.price.input_above is .Some(_)
+            assert back.price.context_limit == .Some(200000)
+            assert back.exact_only
+            assert back.norm == normalize("m")
+        }
+        .None => assert false
+    }
 }
