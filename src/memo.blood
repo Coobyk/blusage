@@ -45,13 +45,13 @@ pub fn memo_key(tag: str) -> u64 needs { std.sys.Fs, std.sys.Env } {
     let buf: Vec<u8> = []
     buf.push_str(tag)
     buf.push_byte(0)
-    for a in std.os.args() {
+    let argv = std.os.args()
+    for a in argv {
         buf.push_str(a)
         buf.push_byte(0)
     }
     buf.push_str(source_sig())
     buf.push_byte(0)
-    let argv = std.os.args()
     if argv.len() > 0 {
         let bin_sig: str = ""
         append_stat_sig(mut bin_sig, argv[0])
