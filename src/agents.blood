@@ -93,9 +93,15 @@ pub fn load_selected(agent: Option<str>, all: bool) -> Vec<UsageEntry> needs { s
     let ids = selected_agents(agent, all)
     let raw: Vec<UsageEntry> = []
     for id in ids {
-        for e in entries_for(id) { raw.push(e.clone()) }
+        let seen: Set<str> = Set.new<str>()
+        let list = entries_for(id)
+        for e in list {
+            let key = e.dedup_key.clone()
+            if key.len > 0 && !seen.insert(key) { continue }
+            raw.push(e.clone())
+        }
     }
-    dedup_entries(raw)
+    raw
 }
 
 test "dedup keeps one entry per agent and key" {
