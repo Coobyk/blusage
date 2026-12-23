@@ -49,6 +49,7 @@ priv fn read_file_at(fd: std.os.Fd, at: u64, len: u64) -> Vec<u8> needs { std.sy
 /// the main file. Missing tail bytes stay zeroed.
 priv fn page_data(db: SqlDb, pg: u64) -> Vec<u8> needs { std.sys.Fs } {
     if db.page_size == 0 || pg == 0 { return [] }
+    if !db.wal_index.is_empty() {
     match db.wal_index.lookup(pg) {
         .Some(off) => {
             let out = Vec.zeroed_u8(db.page_size)
@@ -58,6 +59,7 @@ priv fn page_data(db: SqlDb, pg: u64) -> Vec<u8> needs { std.sys.Fs } {
             return out
         }
         .None => {}
+    }
     }
     let at = (pg - 1) * db.page_size
     if at >= db.file_len { return Vec.zeroed_u8(db.page_size) }
@@ -212,6 +214,38 @@ priv fn max_local(db: SqlDb) -> u64 { db.usable - 35 }
 
 priv fn min_local(db: SqlDb) -> u64 { ((db.usable - 12) * 32 / 255) - 23 }
 
+/// (offset, width) of column `col` inside a record payload.
+priv fn column_span(payload: [u8], col: u64) -> Option<(u64, u64)> {
+    let (header_len, first_type) = varint(payload, 0)
+    let hdr_end = std.num.min<u64>(header_len, payload.len())
+    let at = first_type
+    let off = hdr_end
+    let i: u64 = 0
+    while at < hdr_end {
+        let (t, next) = varint(payload, at)
+        let w = serial_width(t)
+        if i == col { return .Some((off, w)) }
+        off += w
+        if next <= at { break }
+        at = next
+        i += 1
+    }
+    .None
+}
+
+priv fn payload_col_equals(payload: [u8], col: u64, want: str) -> bool {
+    match column_span(payload, col) {
+        .Some(span) => {
+            let off = span.0
+            let w = span.1
+            if off + w > payload.len() { return false }
+            let s = try { std.text.from_utf8_slice(payload[off..off + w])? } catch { _ => return false }
+            s == want
+        }
+        .None => false
+    }
+}
+
 /// Reads a table-leaf payload at `start` inside `page`, following overflow
 /// pages through the pager when the payload exceeds the local quota.
 priv fn read_cell(db: SqlDb, page: [u8], cell: u64, mask: u64) -> SqlRow needs { std.sys.Fs } {
@@ -241,6 +275,49 @@ priv fn read_cell(db: SqlDb, page: [u8], cell: u64, mask: u64) -> SqlRow needs {
     decode_record_mask(out.view_of(), mask)
 }
 
+/// Like `read_cell`, but only returns the row when `pred_col` equals
+/// `pred_val`. The predicate is evaluated on the local payload before the
+/// overflow chain is assembled, so non-matching rows cost almost nothing.
+priv fn read_cell_where(db: SqlDb, page: [u8], cell: u64, mask: u64, pred_col: u64, pred_val: str) -> Option<SqlRow> needs { std.sys.Fs } {
+    let (total, after_total) = varint(page, cell)
+    let (_rowid, start) = varint(page, after_total)
+    if total <= max_local(db) {
+        if start + total > page.len() { return .None }
+        let payload = page[start..start + total]
+        if !payload_col_equals(payload, pred_col, pred_val) { return .None }
+        return .Some(decode_record_mask(payload, mask))
+    }
+    let local_max = max_local(db)
+    let surplus = min_local(db) + ((total - min_local(db)) % (db.usable - 4))
+    let local = if surplus <= local_max { surplus } else { min_local(db) }
+    if start + local + 4 > page.len() { return .None }
+    let local_slice = page[start..start + local]
+    match column_span(local_slice, pred_col) {
+        .Some(span) => {
+            if span.0 + span.1 <= local_slice.len() {
+                if !payload_col_equals(local_slice, pred_col, pred_val) { return .None }
+            }
+        }
+        .None => return .None
+    }
+    let out = Vec.zeroed_u8(total)
+    out.copy_from_slice(0, page, start, local)
+    let done = local
+    let next = u32_be(page, start + local).to_u64()
+    let cur = done
+    let nxt = next
+    while cur < total && nxt != 0 {
+        let ovf = page_data(db, nxt)
+        if ovf.len() < 4 { break }
+        let take = std.num.min<u64>(total - cur, db.usable - 4)
+        out.copy_from_slice(cur, ovf.view_of(), 4, take)
+        cur += take
+        nxt = u32_be(ovf.view_of(), 0).to_u64()
+    }
+    if cur != total { return .None }
+    .Some(decode_record_mask(out.view_of(), mask))
+}
+
 /// Walks the table B-tree rooted at `root`, calling `f` for each leaf row.
 pub fn SqlDb.scan_mask(db: SqlDb, root: u64, mask: u64, f: (move SqlRow) -> ()) needs { std.sys.Fs } {
     let stack: Vec<u64> = []
@@ -259,6 +336,43 @@ pub fn SqlDb.scan_mask(db: SqlDb, root: u64, mask: u64, f: (move SqlRow) -> ()) 
                 let ptr = u16_be(page.view_of(), pts + i * 2).to_u64()
                 if ptr >= page.len() { continue }
                 f(read_cell(db, page.view_of(), ptr, mask))
+            }
+        } else if ptype == 0x05 {
+            let pts = hdr + 12
+            let children: Vec<u64> = []
+            for i in 0..ncell {
+                let ptr = u16_be(page.view_of(), pts + i * 2).to_u64()
+                if ptr >= page.len() { continue }
+                children.push(u32_be(page.view_of(), ptr).to_u64())
+            }
+            stack.push(u32_be(page.view_of(), hdr + 8).to_u64())
+            let i = children.len()
+            while i > 0 {
+                i -= 1
+                stack.push(children[i])
+            }
+        }
+    }
+}
+
+/// Collects every row of a table.
+pub fn SqlDb.scan_where(db: SqlDb, root: u64, mask: u64, pred_col: u64, pred_val: str, f: (move SqlRow) -> ()) needs { std.sys.Fs } {
+    let stack: Vec<u64> = []
+    stack.push(root)
+    while stack.len() > 0 {
+        let pg = try { stack.pop()? } catch { _ => break }
+        if pg == 0 { continue }
+        let page = page_data(db, pg)
+        let hdr: u64 = if pg == 1 { 100 } else { 0 }
+        if hdr + 8 > page.len() { continue }
+        let ptype = page[hdr]
+        let ncell = u16_be(page.view_of(), hdr + 3).to_u64()
+        if ptype == 0x0d {
+            let pts = hdr + 8
+            for i in 0..ncell {
+                let ptr = u16_be(page.view_of(), pts + i * 2).to_u64()
+                if ptr >= page.len() { continue }
+                match read_cell_where(db, page.view_of(), ptr, mask, pred_col, pred_val) { .Some(row) => f(row), .None => () }
             }
         } else if ptype == 0x05 {
             let pts = hdr + 12
@@ -457,13 +571,27 @@ priv fn unquote(s: str) -> str {
 /// Frames whose salt differs from the WAL header belong to an older generation.
 priv fn load_wal(path: str, page_size: u64) -> (Vec<u8>, Map<u64, u64>) needs { std.sys.Fs } {
     let empty_index: Map<u64, u64> = Map.new<u64, u64>()
-    let wal = try { std.sys.Fs.read(path)? } catch { _ => return ([], empty_index) }
-    if wal.len() < 32 || page_size == 0 { return ([], empty_index) }
-    let magic = u32_be(wal.view_of(), 0)
-    if magic != 0x377f0682 && magic != 0x377f0683 { return ([], empty_index) }
-    if u32_be(wal.view_of(), 8).to_u64() != page_size { return ([], empty_index) }
-    let salt1 = u32_be(wal.view_of(), 16)
-    let salt2 = u32_be(wal.view_of(), 20)
+    let st = try { std.sys.Fs.stat(path)? } catch { _ => return ([], empty_index) }
+    if st.len < 56 || page_size == 0 { return ([], empty_index) }
+    let fd = try { std.sys.Fs.open(path, .Read)? } catch { _ => return ([], empty_index) }
+    let header = read_file_at(fd, 0, 32)
+    let magic = u32_be(header.view_of(), 0)
+    let ps = u32_be(header.view_of(), 8).to_u64()
+    if (magic != 0x377f0682 && magic != 0x377f0683) || ps != page_size {
+        try { std.sys.Fs.close(move fd)? } catch { _ => () }
+        return ([], empty_index)
+    }
+    let salt1 = u32_be(header.view_of(), 16)
+    let salt2 = u32_be(header.view_of(), 20)
+    // A stale WAL restarts from a new salt: one frame header tells us the
+    // rest is unusable, so skip reading the multi-megabyte body.
+    let frame0 = read_file_at(fd, 32, 24)
+    if frame0.len() < 16 || u32_be(frame0.view_of(), 8) != salt1 || u32_be(frame0.view_of(), 12) != salt2 {
+        try { std.sys.Fs.close(move fd)? } catch { _ => () }
+        return ([], empty_index)
+    }
+    let wal = read_file_at(fd, 0, st.len)
+    try { std.sys.Fs.close(move fd)? } catch { _ => () }
     let frame_len = 24 + page_size
     let index: Map<u64, u64> = Map.new<u64, u64>()
     let pending: Vec<(u64, u64)> = []

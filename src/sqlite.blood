@@ -112,6 +112,40 @@ fn opencode_model_provider(cur: std.json.Cursor) -> (str, str) {
     (model, provider)
 }
 
+fn opencode_take(row: SqlRow, c_id: Option<u64>, c_session: Option<u64>, c_data: Option<u64>, c_created: Option<u64>, mut out: Vec<UsageEntry>) {
+    let .Some(di) = c_data else { return }
+    let .Some(raw) = row.text_view(di) else { return }
+    if !raw.contains("\"tokens\"") { return }
+    let bytes = std.bytes.of_str(raw)
+    let cur = std.json.Cursor.new(bytes.view_of())
+    let .Some(tok) = jc_child(cur, "tokens") else { return }
+    let (model, provider) = opencode_model_provider(cur)
+    if model.len == 0 || provider.len == 0 { return }
+    let cache = jc_child(tok, "cache")
+    let tokens = Tokens {
+        input: jc_u64(tok, "input"),
+        output: jc_u64(tok, "output"),
+        reasoning: jc_u64(tok, "reasoning"),
+        cache_read: match cache { .Some(c) => jc_u64(c, "read"), .None => 0 },
+        cache_creation: match cache { .Some(c) => jc_u64(c, "write"), .None => 0 },
+    }
+    fold_total(mut tokens, jc_u64(tok, "total"))
+    if tokens.is_zero() { return }
+    let created = match jc_child(cur, "time") {
+        .Some(tc) => jc_i64(tc, "created")
+        .None => match c_created { .Some(ci) => row.i64(ci), .None => 0 }
+    }
+    out.push(UsageEntry {
+        agent: "opencode",
+        timestamp_ms: std.num.max<i64>(created, 0),
+        session_id: if c_session is .Some(si) { row.str(si) } else { "" },
+        model, provider, tokens,
+        cost_usd: jc_f64(cur, "cost"),
+        dedup_key: if c_id is .Some(ii) { row.str(ii) } else { "" },
+        total_override: .None, is_fallback: false, project: "opencode",
+    })
+}
+
 pub fn opencode_entries() -> Vec<UsageEntry> needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
     let out: Vec<UsageEntry> = []
     let .Some(db) = SqlDb.open(opencode_path()) else { return out }
@@ -129,43 +163,15 @@ pub fn opencode_entries() -> Vec<UsageEntry> needs { std.sys.Fs, std.sys.Env, st
         if c_type is .Some(i) { mask |= 1u64 << i }
         if c_data is .Some(i) { mask |= 1u64 << i }
         if c_created is .Some(i) { mask |= 1u64 << i }
-        db.scan_mask(t.root, mask, { move row =>
-            if c_type is .Some(ti) {
-                let ty = row.text_view(ti) ?? ""
-                if ty != "assistant" { return }
-            }
-            let .Some(di) = c_data else { return }
-            let .Some(raw) = row.text_view(di) else { return }
-            if !raw.contains("\"tokens\"") { return }
-            let bytes = std.bytes.of_str(raw)
-            let cur = std.json.Cursor.new(bytes.view_of())
-            let .Some(tok) = jc_child(cur, "tokens") else { return }
-            let (model, provider) = opencode_model_provider(cur)
-            if model.len == 0 || provider.len == 0 { return }
-            let cache = jc_child(tok, "cache")
-            let tokens = Tokens {
-                input: jc_u64(tok, "input"),
-                output: jc_u64(tok, "output"),
-                reasoning: jc_u64(tok, "reasoning"),
-                cache_read: match cache { .Some(c) => jc_u64(c, "read"), .None => 0 },
-                cache_creation: match cache { .Some(c) => jc_u64(c, "write"), .None => 0 },
-            }
-            fold_total(mut tokens, jc_u64(tok, "total"))
-            if tokens.is_zero() { return }
-            let created = match jc_child(cur, "time") {
-                .Some(tc) => jc_i64(tc, "created")
-                .None => match c_created { .Some(ci) => row.i64(ci), .None => 0 }
-            }
-            out.push(UsageEntry {
-                agent: "opencode",
-                timestamp_ms: std.num.max<i64>(created, 0),
-                session_id: if c_session is .Some(si) { row.str(si) } else { "" },
-                model, provider, tokens,
-                cost_usd: jc_f64(cur, "cost"),
-                dedup_key: if c_id is .Some(ii) { row.str(ii) } else { "" },
-                total_override: .None, is_fallback: false, project: "opencode",
+        if c_type is .Some(ti) {
+            db.scan_where(t.root, mask, ti, "assistant", { move row =>
+                opencode_take(row, c_id, c_session, c_data, c_created, mut out)
             })
-        })
+        } else {
+            db.scan_mask(t.root, mask, { move row =>
+                opencode_take(row, c_id, c_session, c_data, c_created, mut out)
+            })
+        }
     }
     out
 }
