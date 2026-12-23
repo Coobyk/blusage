@@ -114,10 +114,8 @@ fn opencode_model_provider(cur: std.json.Cursor) -> (str, str) {
 
 fn opencode_take(row: SqlRow, c_id: Option<u64>, c_session: Option<u64>, c_data: Option<u64>, c_created: Option<u64>, mut out: Vec<UsageEntry>) {
     let .Some(di) = c_data else { return }
-    let .Some(raw) = row.text_view(di) else { return }
-    if !raw.contains("\"tokens\"") { return }
-    let bytes = std.bytes.of_str(raw)
-    let cur = std.json.Cursor.new(bytes.view_of())
+    let .Some(raw) = row.blob_view(di) else { return }
+    let cur = std.json.Cursor.new(raw.view_of())
     let .Some(tok) = jc_child(cur, "tokens") else { return }
     let (model, provider) = opencode_model_provider(cur)
     if model.len == 0 || provider.len == 0 { return }
@@ -163,8 +161,9 @@ pub fn opencode_entries() -> Vec<UsageEntry> needs { std.sys.Fs, std.sys.Env, st
         if c_type is .Some(i) { mask |= 1u64 << i }
         if c_data is .Some(i) { mask |= 1u64 << i }
         if c_created is .Some(i) { mask |= 1u64 << i }
+        let raw_mask: u64 = match c_data { .Some(i) => 1u64 << i, .None => 0 }
         if c_type is .Some(ti) {
-            db.scan_where(t.root, mask, ti, "assistant", { move row =>
+            db.scan_where(t.root, mask, raw_mask, ti, "assistant", { move row =>
                 opencode_take(row, c_id, c_session, c_data, c_created, mut out)
             })
         } else {

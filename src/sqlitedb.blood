@@ -150,7 +150,7 @@ priv fn serial_width(t: u64) -> u64 {
 
 /// Decodes a SQLite record, materializing only the columns whose bit is set in
 /// `mask` (skipped columns become `.Null` but keep their index).
-priv fn decode_record_mask(payload: [u8], mask: u64) -> SqlRow {
+priv fn decode_record_mask_raw(payload: [u8], mask: u64, raw_mask: u64) -> SqlRow {
     let (header_len, first_type) = varint(payload, 0)
     let hdr_end = std.num.min<u64>(header_len, payload.len())
     let types: Vec<u64> = []
@@ -196,7 +196,11 @@ priv fn decode_record_mask(payload: [u8], mask: u64) -> SqlRow {
         } else if t >= 12 && t % 2 == 0 {
             vals.push(.Blob(copy_bytes(payload, off, w)))
         } else if t >= 13 {
-            vals.push(.Text(text_at(payload, off, w)))
+            if ((raw_mask >> col) & 1) == 1 {
+                vals.push(.Blob(copy_bytes(payload, off, w)))
+            } else {
+                vals.push(.Text(text_at(payload, off, w)))
+            }
         } else {
             vals.push(.Null)
         }
@@ -204,6 +208,10 @@ priv fn decode_record_mask(payload: [u8], mask: u64) -> SqlRow {
         col += 1
     }
     SqlRow { vals }
+}
+
+priv fn decode_record_mask(payload: [u8], mask: u64) -> SqlRow {
+    decode_record_mask_raw(payload, mask, 0)
 }
 
 priv fn decode_record(payload: [u8]) -> SqlRow {
@@ -278,14 +286,14 @@ priv fn read_cell(db: SqlDb, page: [u8], cell: u64, mask: u64) -> SqlRow needs {
 /// Like `read_cell`, but only returns the row when `pred_col` equals
 /// `pred_val`. The predicate is evaluated on the local payload before the
 /// overflow chain is assembled, so non-matching rows cost almost nothing.
-priv fn read_cell_where(db: SqlDb, page: [u8], cell: u64, mask: u64, pred_col: u64, pred_val: str) -> Option<SqlRow> needs { std.sys.Fs } {
+priv fn read_cell_where(db: SqlDb, page: [u8], cell: u64, mask: u64, raw_mask: u64, pred_col: u64, pred_val: str) -> Option<SqlRow> needs { std.sys.Fs } {
     let (total, after_total) = varint(page, cell)
     let (_rowid, start) = varint(page, after_total)
     if total <= max_local(db) {
         if start + total > page.len() { return .None }
         let payload = page[start..start + total]
         if !payload_col_equals(payload, pred_col, pred_val) { return .None }
-        return .Some(decode_record_mask(payload, mask))
+        return .Some(decode_record_mask_raw(payload, mask, raw_mask))
     }
     let local_max = max_local(db)
     let surplus = min_local(db) + ((total - min_local(db)) % (db.usable - 4))
@@ -315,7 +323,7 @@ priv fn read_cell_where(db: SqlDb, page: [u8], cell: u64, mask: u64, pred_col: u
         nxt = u32_be(ovf.view_of(), 0).to_u64()
     }
     if cur != total { return .None }
-    .Some(decode_record_mask(out.view_of(), mask))
+    .Some(decode_record_mask_raw(out.view_of(), mask, raw_mask))
 }
 
 /// Walks the table B-tree rooted at `root`, calling `f` for each leaf row.
@@ -378,7 +386,7 @@ pub fn SqlDb.scan_mask(db: SqlDb, root: u64, mask: u64, f: (move SqlRow) -> ()) 
 }
 
 /// Collects every row of a table.
-pub fn SqlDb.scan_where(db: SqlDb, root: u64, mask: u64, pred_col: u64, pred_val: str, f: (move SqlRow) -> ()) needs { std.sys.Fs } {
+pub fn SqlDb.scan_where(db: SqlDb, root: u64, mask: u64, raw_mask: u64, pred_col: u64, pred_val: str, f: (move SqlRow) -> ()) needs { std.sys.Fs } {
     let stack: Vec<u64> = []
     stack.push(root)
     while stack.len() > 0 {
@@ -394,7 +402,7 @@ pub fn SqlDb.scan_where(db: SqlDb, root: u64, mask: u64, pred_col: u64, pred_val
             for i in 0..ncell {
                 let ptr = u16_be(page.view_of(), pts + i * 2).to_u64()
                 if ptr >= page.len() { continue }
-                match read_cell_where(db, page.view_of(), ptr, mask, pred_col, pred_val) { .Some(row) => f(row), .None => () }
+                match read_cell_where(db, page.view_of(), ptr, mask, raw_mask, pred_col, pred_val) { .Some(row) => f(row), .None => () }
             }
         } else if ptype == 0x05 {
             let pts = hdr + 12
@@ -501,6 +509,17 @@ pub fn SqlRow.text_view(row: SqlRow, i: u64) -> Option<view str> {
     match row.vals.get_view(i) {
         .Some(v) => match v {
             .Text(s) => .Some(s[0..s.len()])
+            _ => .None
+        }
+        .None => .None
+    }
+}
+
+/// Borrowed blob value (used for raw JSON payloads decoded without UTF-8 validation).
+pub fn SqlRow.blob_view(row: SqlRow, i: u64) -> Option<view Vec<u8>> {
+    match row.vals.get_view(i) {
+        .Some(v) => match v {
+            .Blob(b) => .Some(b)
             _ => .None
         }
         .None => .None
