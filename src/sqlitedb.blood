@@ -256,6 +256,48 @@ priv fn payload_col_equals(payload: [u8], col: u64, want: str) -> bool {
 
 /// Reads a table-leaf payload at `start` inside `page`, following overflow
 /// pages through the pager when the payload exceeds the local quota.
+/// Copies the overflow chain into `out`, batching contiguous pages when no
+/// WAL overlay is active.
+priv fn fill_overflow(db: SqlDb, mut out: Vec<u8>, done0: u64, next0: u64, total: u64) -> u64 needs { std.sys.Fs } {
+    let done = done0
+    let cur = next0
+    while done < total && cur != 0 {
+        if !db.wal_index.is_empty() {
+            let ovf = page_data(db, cur)
+            if ovf.len() < 4 { break }
+            let take = std.num.min<u64>(total - done, db.usable - 4)
+            out.copy_from_slice(done, ovf.view_of(), 4, take)
+            done += take
+            cur = u32_be(ovf.view_of(), 0).to_u64()
+            continue
+        }
+        let per = db.usable - 4
+        let need = (total - done + per - 1) / per
+        let batch = std.num.min<u64>(8, need)
+        let at = (cur - 1) * db.page_size
+        let chunk = read_file_at(db.fd, at, batch * db.page_size)
+        let i: u64 = 0
+        let pgnum = cur
+        let progressed = false
+        while i < batch && done < total {
+            let base = i * db.page_size
+            if base + 4 > chunk.len() { break }
+            let take = std.num.min<u64>(total - done, per)
+            if base + 4 + take > chunk.len() { break }
+            out.copy_from_slice(done, chunk.view_of(), base + 4, take)
+            done += take
+            let nxt = u32_be(chunk.view_of(), base).to_u64()
+            cur = nxt
+            progressed = true
+            if nxt != pgnum + 1 { break }
+            pgnum = nxt
+            i += 1
+        }
+        if !progressed { break }
+    }
+    done
+}
+
 priv fn read_cell(db: SqlDb, page: [u8], cell: u64, mask: u64) -> SqlRow needs { std.sys.Fs } {
     let (total, after_total) = varint(page, cell)
     let (_rowid, start) = varint(page, after_total)
@@ -269,16 +311,7 @@ priv fn read_cell(db: SqlDb, page: [u8], cell: u64, mask: u64) -> SqlRow needs {
     if start + local + 4 > page.len() { return SqlRow { vals: [] } }
     let out = Vec.zeroed_u8(total)
     out.copy_from_slice(0, page, start, local)
-    let done = local
-    let next = u32_be(page, start + local).to_u64()
-    while done < total && next != 0 {
-        let ovf = page_data(db, next)
-        if ovf.len() < 4 { break }
-        let take = std.num.min<u64>(total - done, db.usable - 4)
-        out.copy_from_slice(done, ovf.view_of(), 4, take)
-        done += take
-        next = u32_be(ovf.view_of(), 0).to_u64()
-    }
+    let done = fill_overflow(db, mut out, local, u32_be(page, start + local).to_u64(), total)
     if done != total { return SqlRow { vals: [] } }
     decode_record_mask(out.view_of(), mask)
 }
@@ -310,18 +343,7 @@ priv fn read_cell_where(db: SqlDb, page: [u8], cell: u64, mask: u64, raw_mask: u
     }
     let out = Vec.zeroed_u8(total)
     out.copy_from_slice(0, page, start, local)
-    let done = local
-    let next = u32_be(page, start + local).to_u64()
-    let cur = done
-    let nxt = next
-    while cur < total && nxt != 0 {
-        let ovf = page_data(db, nxt)
-        if ovf.len() < 4 { break }
-        let take = std.num.min<u64>(total - cur, db.usable - 4)
-        out.copy_from_slice(cur, ovf.view_of(), 4, take)
-        cur += take
-        nxt = u32_be(ovf.view_of(), 0).to_u64()
-    }
+    let cur = fill_overflow(db, mut out, local, u32_be(page, start + local).to_u64(), total)
     if cur != total { return .None }
     .Some(decode_record_mask_raw(out.view_of(), mask, raw_mask))
 }
