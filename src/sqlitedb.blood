@@ -132,8 +132,23 @@ priv fn text_at(b: [u8], off: u64, n: u64) -> str {
     try { std.text.from_utf8_slice(b[off..off + n])? } catch { _ => "" }
 }
 
-/// Decodes a SQLite record (header of serial types followed by the body).
-priv fn decode_record(payload: [u8]) -> SqlRow {
+/// Body width of one SQLite serial type.
+priv fn serial_width(t: u64) -> u64 {
+    if t == 0 || t == 8 || t == 9 { return 0 }
+    if t == 1 { return 1 }
+    if t == 2 { return 2 }
+    if t == 3 { return 3 }
+    if t == 4 { return 4 }
+    if t == 5 { return 6 }
+    if t == 6 || t == 7 { return 8 }
+    if t >= 12 && t % 2 == 0 { return (t - 12) / 2 }
+    if t >= 13 { return (t - 13) / 2 }
+    0
+}
+
+/// Decodes a SQLite record, materializing only the columns whose bit is set in
+/// `mask` (skipped columns become `.Null` but keep their index).
+priv fn decode_record_mask(payload: [u8], mask: u64) -> SqlRow {
     let (header_len, first_type) = varint(payload, 0)
     let hdr_end = std.num.min<u64>(header_len, payload.len())
     let types: Vec<u64> = []
@@ -146,47 +161,51 @@ priv fn decode_record(payload: [u8]) -> SqlRow {
     }
     let off = hdr_end
     let vals: Vec<SqlVal> = []
+    let col: u64 = 0
     for t in types {
+        let want = ((mask >> col) & 1) == 1
+        let w = serial_width(t)
+        if !want {
+            off += w
+            vals.push(.Null)
+            col += 1
+            continue
+        }
         if t == 0 {
             vals.push(.Null)
         } else if t == 1 {
             vals.push(.Int(int_be(payload, off, 1)))
-            off += 1
         } else if t == 2 {
             vals.push(.Int(int_be(payload, off, 2)))
-            off += 2
         } else if t == 3 {
             vals.push(.Int(int_be(payload, off, 3)))
-            off += 3
         } else if t == 4 {
             vals.push(.Int(int_be(payload, off, 4)))
-            off += 4
         } else if t == 5 {
             vals.push(.Int(int_be(payload, off, 6)))
-            off += 6
         } else if t == 6 {
             vals.push(.Int(int_be(payload, off, 8)))
-            off += 8
         } else if t == 7 {
             vals.push(.Real(std.f64.from_bits(u64_be(payload, off))))
-            off += 8
         } else if t == 8 {
             vals.push(.Int(0))
         } else if t == 9 {
             vals.push(.Int(1))
         } else if t >= 12 && t % 2 == 0 {
-            let n = (t - 12) / 2
-            vals.push(.Blob(copy_bytes(payload, off, n)))
-            off += n
+            vals.push(.Blob(copy_bytes(payload, off, w)))
         } else if t >= 13 {
-            let n = (t - 13) / 2
-            vals.push(.Text(text_at(payload, off, n)))
-            off += n
+            vals.push(.Text(text_at(payload, off, w)))
         } else {
             vals.push(.Null)
         }
+        off += w
+        col += 1
     }
     SqlRow { vals }
+}
+
+priv fn decode_record(payload: [u8]) -> SqlRow {
+    decode_record_mask(payload, 0xffff_ffff_ffff_ffff)
 }
 
 priv fn max_local(db: SqlDb) -> u64 { db.usable - 35 }
@@ -195,12 +214,12 @@ priv fn min_local(db: SqlDb) -> u64 { ((db.usable - 12) * 32 / 255) - 23 }
 
 /// Reads a table-leaf payload at `start` inside `page`, following overflow
 /// pages through the pager when the payload exceeds the local quota.
-priv fn read_cell(db: SqlDb, page: [u8], cell: u64) -> SqlRow needs { std.sys.Fs } {
+priv fn read_cell(db: SqlDb, page: [u8], cell: u64, mask: u64) -> SqlRow needs { std.sys.Fs } {
     let (total, after_total) = varint(page, cell)
     let (_rowid, start) = varint(page, after_total)
     if total <= max_local(db) {
         if start + total > page.len() { return SqlRow { vals: [] } }
-        return decode_record(page[start..start + total])
+        return decode_record_mask(page[start..start + total], mask)
     }
     let local_max = max_local(db)
     let surplus = min_local(db) + ((total - min_local(db)) % (db.usable - 4))
@@ -219,11 +238,11 @@ priv fn read_cell(db: SqlDb, page: [u8], cell: u64) -> SqlRow needs { std.sys.Fs
         next = u32_be(ovf.view_of(), 0).to_u64()
     }
     if done != total { return SqlRow { vals: [] } }
-    decode_record(out.view_of())
+    decode_record_mask(out.view_of(), mask)
 }
 
 /// Walks the table B-tree rooted at `root`, calling `f` for each leaf row.
-pub fn SqlDb.scan(db: SqlDb, root: u64, f: (move SqlRow) -> ()) needs { std.sys.Fs } {
+pub fn SqlDb.scan_mask(db: SqlDb, root: u64, mask: u64, f: (move SqlRow) -> ()) needs { std.sys.Fs } {
     let stack: Vec<u64> = []
     stack.push(root)
     while stack.len() > 0 {
@@ -239,7 +258,7 @@ pub fn SqlDb.scan(db: SqlDb, root: u64, f: (move SqlRow) -> ()) needs { std.sys.
             for i in 0..ncell {
                 let ptr = u16_be(page.view_of(), pts + i * 2).to_u64()
                 if ptr >= page.len() { continue }
-                f(read_cell(db, page.view_of(), ptr))
+                f(read_cell(db, page.view_of(), ptr, mask))
             }
         } else if ptype == 0x05 {
             let pts = hdr + 12
@@ -260,6 +279,10 @@ pub fn SqlDb.scan(db: SqlDb, root: u64, f: (move SqlRow) -> ()) needs { std.sys.
 }
 
 /// Collects every row of a table.
+pub fn SqlDb.scan(db: SqlDb, root: u64, f: (move SqlRow) -> ()) needs { std.sys.Fs } {
+    db.scan_mask(root, 0xffff_ffff_ffff_ffff, f)
+}
+
 pub fn SqlDb.rows(db: SqlDb, t: SqlTable) -> Vec<SqlRow> needs { std.sys.Fs } {
     let out: Vec<SqlRow> = []
     db.scan(t.root, { move row => out.push(row) })
@@ -331,6 +354,17 @@ pub fn SqlRow.f64(row: SqlRow, i: u64) -> Option<f64> {
                 let parsed = try { std.num.parse_f64(s)? } catch { _ => return .None }
                 .Some(parsed)
             }
+            _ => .None
+        }
+        .None => .None
+    }
+}
+
+/// Borrowed text value, avoiding a copy for large payload columns.
+pub fn SqlRow.text_view(row: SqlRow, i: u64) -> Option<view str> {
+    match row.vals.get_view(i) {
+        .Some(v) => match v {
+            .Text(s) => .Some(s[0..s.len()])
             _ => .None
         }
         .None => .None

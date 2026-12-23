@@ -36,8 +36,8 @@ pub fn run_report(kind: ReportKind, opts: ReportOptions, agent: Option<str>) -> 
     let pricing = Pricing.load(opts.offline && !opts.no_offline)
     let raw = load_selected(agent.clone(), opts.all)
     if raw.is_empty() { return out("No usage data found.\n")? }
-    let detected = detected_names(raw.clone())
-    let filtered = apply_filters(raw, opts.clone(), ctx, kind)
+    let detected = detected_names(raw)
+    let filtered = apply_filters(move raw, opts.clone(), ctx, kind)
     let entries: Vec<UsageEntry> = if kind is .Session && opts.id is .Some(sid) {
         let picked: Vec<UsageEntry> = []
         for e in filtered {
@@ -86,8 +86,8 @@ pub fn run_blocks(opts: ReportOptions, agent: Option<str>) -> u8 needs { std.sys
         if opts.json { return out("{\"blocks\":[]}\n")? }
         return out("No usage data found.\n")?
     }
-    let detected = detected_names(entries.clone())
-    let entries = apply_filters(entries, opts.clone(), ctx, .Daily)
+    let detected = detected_names(entries)
+    let entries = apply_filters(move entries, opts.clone(), ctx, .Daily)
     let length = if opts.session_length > 0.0 { opts.session_length } else { DEFAULT_SESSION_HOURS }
     let now = now_ms()
     let all = billing_blocks(entries, length, now, pricing.clone())

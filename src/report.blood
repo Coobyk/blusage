@@ -188,11 +188,12 @@ pub fn row_of(ctx: ReportCtx, period: str, a: Acc) -> Row {
     }
 }
 
-pub fn apply_filters(entries: Vec<UsageEntry>, opts: ReportOptions, ctx: ReportCtx, kind: ReportKind) -> Vec<UsageEntry> needs { std.sys.Clock } {
+pub fn apply_filters(move entries: Vec<UsageEntry>, opts: ReportOptions, ctx: ReportCtx, kind: ReportKind) -> Vec<UsageEntry> needs { std.sys.Clock } {
     let out: Vec<UsageEntry> = []
     let since = if opts.since is .Some(s) { if parse_bound(s) is .Some(d) { date_str(d) } else { "" } } else { "" }
     let until = if opts.until is .Some(s) { if parse_bound(s) is .Some(d) { date_str(d) } else { "" } } else { "" }
     let last = if opts.last is .Some(n) && n > 0 { last_since_date(kind, n, ctx.tz, ctx.sow) } else { "" }
+    if since.len == 0 && until.len == 0 && last.len == 0 && opts.project is .None { return entries }
     for e in entries {
         let day = date_key(e.timestamp_ms, ctx.tz)
         if since.len > 0 && day < since { continue }

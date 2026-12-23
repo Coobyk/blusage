@@ -209,16 +209,14 @@ fn boundary(b: u8) -> bool {
 
 fn contains_key(value: str, key: str) -> bool {
     if key.len == 0 || key.len > value.len { return false }
-    let v = value
     let at: u64 = 0
     while at + key.len <= value.len {
-        if v[at..at + key.len] == key {
-            let pre_ok = at == 0 || !boundary(v.byte(at - 1))
-            let end = at + key.len
-            let suf_ok = end == value.len || !boundary(v.byte(end))
-            if pre_ok && suf_ok { return true }
-        }
-        at += 1
+        let found = try { std.text.find_from(value, key, at)? } catch { _ => return false }
+        let pre_ok = found == 0 || !boundary(value.byte(found - 1))
+        let end = found + key.len
+        let suf_ok = end == value.len || !boundary(value.byte(end))
+        if pre_ok && suf_ok { return true }
+        at = found + 1
     }
     false
 }
