@@ -30,6 +30,8 @@ fn sections_of(opts: ReportOptions) -> Vec<ReportKind> {
 
 /// Build and print a period report.
 pub fn run_report(kind: ReportKind, opts: ReportOptions, agent: Option<str>) -> u8 needs { std.sys.Host } fails { std.sys.IoError } {
+    let memo = memo_key("report")
+    if memo_get(memo) is .Some(cached) { return out(cached)? }
     let ctx = ReportCtx.from_options(opts.clone(), agent.clone())
     let pricing = Pricing.load(opts.offline && !opts.no_offline)
     let raw = load_selected(agent.clone(), opts.all)
@@ -45,7 +47,7 @@ pub fn run_report(kind: ReportKind, opts: ReportOptions, agent: Option<str>) -> 
     } else { filtered }
     let sections: Vec<ReportKind> = if opts.sections is .Some(_) { sections_of(opts.clone()) } else { [kind] }
 
-    if opts.json {
+    let rendered: str = if opts.json {
         let obj = std.json.object()
         let totals = Totals {}
         for sec in sections {
@@ -56,10 +58,10 @@ pub fn run_report(kind: ReportKind, opts: ReportOptions, agent: Option<str>) -> 
         }
         let legacy = !ctx.merged && ctx.agent == "codex"
         obj.push("totals", totals_json(totals, legacy, ctx.merged, ctx.no_cost))
-        out("${std.json.Value.encode(obj.finish())}\n")?
+        "${std.json.Value.encode(obj.finish())}\n"
     } else if sections.len() == 1 {
         let rows = if kind is .Session { session_rows(entries, ctx, pricing) } else { period_rows(entries, kind, ctx, pricing) }
-        out(report_table(rows, kind, ctx, detected))?
+        report_table(rows, kind, ctx, detected)
     } else {
         let text: str = ""
         for sec in sections {
@@ -67,11 +69,15 @@ pub fn run_report(kind: ReportKind, opts: ReportOptions, agent: Option<str>) -> 
             text.push(report_table(rows, sec, ctx, detected.clone()))
             text.push("\n")
         }
-        out(text)?
+        text
     }
+    memo_put(memo, rendered)
+    out(rendered)?
 }
 
 pub fn run_blocks(opts: ReportOptions, agent: Option<str>) -> u8 needs { std.sys.Host } fails { std.sys.IoError } {
+    let memo = memo_key("blocks")
+    if memo_get(memo) is .Some(cached) { return out(cached)? }
     let ctx = ReportCtx.from_options(opts.clone(), agent.clone())
     let pricing = Pricing.load(opts.offline && !opts.no_offline)
     let scope: Option<str> = if agent is .Some(_) { agent.clone() } else if opts.all { .None } else { .Some("claude") }
@@ -93,13 +99,15 @@ pub fn run_blocks(opts: ReportOptions, agent: Option<str>) -> u8 needs { std.sys
     }
     let rows: Vec<BlockRow> = []
     for b in selected { rows.push(block_row(b, ctx, opts.token_limit, now)) }
-    if opts.json {
+    let rendered: str = if opts.json {
         let o = std.json.object()
         o.push("blocks", std.json.Value.parse(blocks_json(rows)) ?? .Null)
-        out("${std.json.Value.encode(o.finish())}\n")?
+        "${std.json.Value.encode(o.finish())}\n"
     } else {
-        out(blocks_table(rows, ctx, detected))?
+        blocks_table(rows, ctx, detected)
     }
+    memo_put(memo, rendered)
+    out(rendered)?
 }
 
 pub fn run(inv: Invocation) -> u8 needs { std.sys.Host } fails { std.sys.IoError } {

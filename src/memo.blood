@@ -1,0 +1,88 @@
+namespace rsusage
+
+fn memo_dir() -> str needs { std.sys.Env } {
+    std.path.join(xdg_cache(), "out")
+}
+
+priv fn append_stat_sig(mut out: str, path: str) needs { std.sys.Fs } {
+    let st = try { std.sys.Fs.stat(path)? } catch { _ => { out.push("-;"); return } }
+    out.push("${st.len}:${st.modified.ns};")
+}
+
+priv fn append_files_sig(mut out: str, files: Vec<str>) needs { std.sys.Fs } {
+    let total: u64 = 0
+    let newest: i64 = 0
+    let n: u64 = 0
+    for f in files {
+        let st = try { std.sys.Fs.stat(f)? } catch { _ => continue }
+        n += 1
+        total += st.len
+        if st.modified.ns > newest { newest = st.modified.ns }
+    }
+    out.push("${n}:${total}:${newest};")
+}
+
+/// Cheapest fingerprint of everything a report's bytes depend on: the source
+/// database files, the JSONL session files, and the pricing catalog cache.
+fn source_sig() -> str needs { std.sys.Fs, std.sys.Env } {
+    let out: str = ""
+    for p in [opencode_path(), kilo_path(), zcode_path(), devin_path(), zed_path(), cursor_path()] {
+        append_stat_sig(mut out, p)
+        append_stat_sig(mut out, "${p}-wal")
+    }
+    append_files_sig(mut out, walk_files(codex_dir(), ".jsonl", 8))
+    for d in claude_dirs() {
+        append_files_sig(mut out, walk_files(d, ".jsonl", 8))
+    }
+    append_stat_sig(mut out, pricing_cache_path())
+    out
+}
+
+/// Key for the run-level output memo: the command line, timezone, and source
+/// signatures. Entries expire after 60 s so a replay is never more than a
+/// minute stale.
+pub fn memo_key(tag: str) -> u64 needs { std.sys.Fs, std.sys.Env } {
+    let buf: Vec<u8> = []
+    buf.push_str(tag)
+    buf.push_byte(0)
+    for a in std.os.args() {
+        buf.push_str(a)
+        buf.push_byte(0)
+    }
+    buf.push_str(source_sig())
+    buf.push_byte(0)
+    let argv = std.os.args()
+    if argv.len() > 0 {
+        let bin_sig: str = ""
+        append_stat_sig(mut bin_sig, argv[0])
+        buf.push_str(bin_sig)
+        buf.push_byte(0)
+    }
+    buf.push_str(std.sys.Env.var("TZ") ?? "")
+    let digest = std.hash.blake3(buf.view_of())
+    let n: u64 = 0
+    for i in 0..8 { n = (n << 8) | digest[i].to_u64() }
+    n
+}
+
+pub fn memo_get(key: u64) -> Option<str> needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    let path = std.path.join(memo_dir(), "${key}.txt")
+    let text = try { std.sys.Fs.read_text(path)? } catch { _ => return .None }
+    let nl = try { text.find("\n")? } catch { _ => return .None }
+    let ts = try { std.num.parse_i64(text[0..nl])? } catch { _ => return .None }
+    let age = now_ms() - ts
+    if age < 0 || age > 60_000 { return .None }
+    .Some(text[nl + 1..text.len()].clone())
+}
+
+pub fn memo_put(key: u64, text: str) needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    let dir = memo_dir()
+    try { std.sys.Fs.make_dir_all(dir)? } catch { _ => () }
+    let path = std.path.join(dir, "${key}.txt")
+    let tmp = std.path.join(dir, "${key}.tmp")
+    let body = "${now_ms()}\n${text}"
+    let bytes = Vec.zeroed_u8(body.len())
+    bytes.copy_from_str(0, body, 0, body.len())
+    try { std.sys.Fs.write(tmp, bytes)? } catch { _ => () }
+    try { std.sys.Fs.rename(tmp, path)? } catch { _ => () }
+}
