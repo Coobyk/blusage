@@ -1,0 +1,45 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            name: linux-x86_64
+          - os: macos-latest
+            name: macos-aarch64
+          - os: windows-latest
+            name: windows-x86_64
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Blood
+        shell: bash
+        run: |
+          curl -fsSLO https://github.com/anomalyco/blood/raw/HEAD/tools/install/install.sh
+          sh install.sh
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+      - name: Check
+        shell: bash
+        run: blood check
+      - name: Test
+        shell: bash
+        run: blood test
+      - name: Build
+        shell: bash
+        run: |
+          set -euo pipefail
+          bin="rsusage"
+          if [ "${{ matrix.os }}" = "windows-latest" ]; then bin="rsusage.exe"; fi
+          blood build rsusage.main -o "$bin"
+          ls -lh "$bin"
