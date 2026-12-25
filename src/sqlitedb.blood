@@ -417,6 +417,15 @@ pub fn SqlDb.scan_where_payload(db: SqlDb, root: u64, pred_col: u64, pred_val: s
             for i in 0..ncell {
                 let ptr = u16_be(page.view_of(), pts + i * 2).to_u64()
                 if ptr >= page.len() { continue }
+                let (total, after_total) = varint(page.view_of(), ptr)
+                let (_rowid, start) = varint(page.view_of(), after_total)
+                if total <= max_local(db) {
+                    if start + total <= page.len() {
+                        let payload = page[start..start + total]
+                        if payload_col_equals(payload, pred_col, pred_val) { f(payload) }
+                    }
+                    continue
+                }
                 match read_payload_where(db, page.view_of(), ptr, pred_col, pred_val) {
                     .Some(payload) => f(payload.view_of()),
                     .None => ()
