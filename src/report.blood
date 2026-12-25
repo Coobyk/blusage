@@ -147,7 +147,7 @@ pub fn row_of(ctx: ReportCtx, period: str, a: Acc) -> Row {
     }
 
     let agents: Vec<AgentRow> = []
-    if ctx.merged && ctx.by_agent {
+    if ctx.merged {
         for ag in a.agents {
             let mr = ordered_model_rows(ctx, ag.models.clone(), ag.model_order.clone())
             let used: Vec<str> = []

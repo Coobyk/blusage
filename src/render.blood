@@ -251,6 +251,7 @@ pub fn simple_table(headers: Vec<str>, rows: Vec<Vec<str>>, right: Vec<bool>) ->
 }
 
 pub fn report_table(rows: Vec<Row>, kind: ReportKind, ctx: ReportCtx, detected: Vec<str>) -> str {
+    if ctx.merged { return merged_table(rows, kind, ctx, detected) }
     let headers: Vec<str> = ["Date", "Input", "Output", "Cache Create", "Cache Read", "Total Tokens"]
     if !ctx.no_cost { headers.push("Cost") }
     let data: Vec<Vec<str>> = []
@@ -365,4 +366,312 @@ pub fn blocks_json(rows: Vec<BlockRow>) -> str {
         items.push(o.finish())
     }
     std.json.Value.encode(.List { items })
+}
+
+// ---------------------------------------------------------------------------
+// ccusage-style merged "All" table (matches the pre-rewrite rsusage output)
+// ---------------------------------------------------------------------------
+
+fn vis_width(s: str) -> u64 {
+    let n: u64 = 0
+    let i: u64 = 0
+    while i < s.len {
+        let b = s.byte(i)
+        i += if b < 0x80 { 1 } else if b < 0xE0 { 2 } else if b < 0xF0 { 3 } else { 4 }
+        n += 1
+    }
+    n
+}
+
+fn max_line_width(s: str) -> u64 {
+    let best: u64 = 0
+    for line in s.split("\n") {
+        let w = vis_width(line)
+        if w > best { best = w }
+    }
+    best
+}
+
+fn trunc_vis(s: str, width: u64) -> str {
+    if vis_width(s) <= width { return s.clone() }
+    if width == 0 { return "" }
+    if width == 1 { return "…" }
+    let out: str = ""
+    let used: u64 = 0
+    let i: u64 = 0
+    while i < s.len {
+        let b = s.byte(i)
+        let step = if b < 0x80 { 1 } else if b < 0xE0 { 2 } else if b < 0xF0 { 3 } else { 4 }
+        if used + 1 >= width { break }
+        out.push(s[i..i + step].clone())
+        used += 1
+        i += step
+    }
+    out.push("…")
+    out
+}
+
+fn short_model_name(model: str) -> str {
+    let m = model.clone()
+    if m.starts_with("anthropic/claude-") { m = m[18..].clone() }
+    else if m.starts_with("claude-") { m = m[7..].clone() }
+    let parts: Vec<str> = []
+    for p in m.split("-") { parts.push(p.clone()) }
+    if parts.len() >= 3 && parts[parts.len() - 1].len == 8 {
+        let out: str = ""
+        for i in 0..parts.len() - 1 {
+            if i > 0 { out.push("-") }
+            out.push(parts[i].clone())
+        }
+        return out
+    }
+    m
+}
+
+fn format_models_multiline(models: Vec<str>) -> str {
+    let names: Vec<str> = []
+    for m in models { names.push(short_model_name(m)) }
+    names.sort()
+    let out: str = ""
+    let prev = ""
+    let first = true
+    for n in names {
+        if !first && n == prev { continue }
+        if !first { out.push("\n") }
+        out.push("- ")
+        out.push(n.clone())
+        prev = n.clone()
+        first = false
+    }
+    out
+}
+
+fn wrap_period(p: str) -> str {
+    if p.len == 10 && p.byte(4) == '-' {
+        return "${p[0..4]}\n${p[5..10]}"
+    }
+    p.clone()
+}
+
+fn banner_block(title: str, subtitle: str) -> str {
+    let cw: u64 = std.num.max<u64>(std.num.max<u64>(vis_width(title), vis_width(subtitle)), 40) + 2
+    let out: str = ""
+    out.push("\n")
+    let top = "╭"
+    for _ in 0..cw + 2 { top.push("─") }
+    top.push("╮")
+    out.push(top)
+    out.push("\n")
+    let blank = "│"
+    for _ in 0..cw + 2 { blank.push(" ") }
+    blank.push("│")
+    out.push(blank)
+    out.push("\n")
+    for line in [title.clone(), subtitle.clone()] {
+        let pad = cw - vis_width(line)
+        let left = pad / 2
+        let right = pad - left
+        let row = "│ "
+        for _ in 0..left { row.push(" ") }
+        row.push(line)
+        for _ in 0..right { row.push(" ") }
+        row.push(" │")
+        out.push(row)
+        out.push("\n")
+    }
+    out.push(blank)
+    out.push("\n")
+    let bot = "╰"
+    for _ in 0..cw + 2 { bot.push("─") }
+    bot.push("╯")
+    out.push(bot)
+    out.push("\n")
+    out
+}
+
+fn grid_border(widths: Vec<u64>, left: str, mid: str, right: str) -> str {
+    let out = left.clone()
+    for i in 0..widths.len() {
+        for _ in 0..widths[i] { out.push("─") }
+        out.push(if i + 1 == widths.len() { right } else { mid })
+    }
+    out
+}
+
+fn grid_row(cells: Vec<str>, widths: Vec<u64>, right_align: Vec<bool>, line: u64) -> str {
+    let out = "│"
+    for i in 0..cells.len() {
+        let text = ""
+        let part = cells[i].split("\n")
+        let idx: u64 = 0
+        for p in part {
+            if idx == line { text = p.clone() }
+            idx += 1
+        }
+        let t = trunc_vis(text, widths[i])
+        let pad = widths[i] - vis_width(t)
+        out.push(" ")
+        if right_align[i] {
+            for _ in 0..pad { out.push(" ") }
+            out.push(t)
+        } else {
+            out.push(t)
+            for _ in 0..pad { out.push(" ") }
+        }
+        out.push(" │")
+    }
+    out
+}
+
+pub fn merged_table(rows: Vec<Row>, kind: ReportKind, ctx: ReportCtx, detected: Vec<str>) -> str {
+    let subtitle = "Detected: "
+    if detected.is_empty() { subtitle.push("None") }
+    else {
+        for i in 0..detected.len() {
+            if i > 0 { subtitle.push(", ") }
+            subtitle.push(detected[i].clone())
+        }
+    }
+    let title = "Coding (Agent) CLI Usage Report - ${ReportKind.label(kind)}"
+    let out = banner_block(title, subtitle)
+    out.push("\n")
+
+    let first_col = match kind {
+        .Daily => "Date"
+        .Weekly => "Week"
+        .Monthly => "Month"
+        _ => "Session"
+    }
+    let headers: Vec<str> = [first_col, "Agent", "Models", "Input", "Output", "Cache Create", "Cache Read", "Total Tokens", "Cost (USD)"]
+    let right: Vec<bool> = [false, false, false, true, true, true, true, true, true]
+
+    let data: Vec<Vec<str>> = []
+    for r in rows {
+        let all_models = if r.agent_breakdowns.is_empty() { format_models_multiline(r.models_used) } else { "" }
+        data.push([
+            wrap_period(r.period),
+            "All".clone(),
+            all_models,
+            commas(r.input_tokens), commas(r.output_tokens), commas(r.cache_creation_tokens),
+            commas(r.cache_read_tokens), commas(r.total_tokens), money(r.total_cost),
+        ])
+        for a in r.agent_breakdowns {
+            data.push([
+                "".clone(),
+                "- ${agent_display(a.agent)}".clone(),
+                format_models_multiline(a.models_used),
+                commas(a.input_tokens), commas(a.output_tokens), commas(a.cache_creation_tokens),
+                commas(a.cache_read_tokens), commas(a.total_tokens), money(a.total_cost),
+            ])
+        }
+    }
+    let t = totals_of(rows.clone())
+    data.push([
+        "Total".clone(), "".clone(), "".clone(),
+        commas(t.input_tokens), commas(t.output_tokens), commas(t.cache_creation_tokens),
+        commas(t.cache_read_tokens), commas(t.total_tokens), money(t.total_cost),
+    ])
+
+    let widths: Vec<u64> = [10, 14, 13, 12, 11, 11, 14, 14, 11]
+    out.push(grid_border(widths.clone(), "┌", "┬", "┐"))
+    out.push("\n")
+    for line in expand_row(headers, widths.clone()) {
+        out.push(physical_line(line, widths.clone(), right.clone()))
+        out.push("\n")
+    }
+    out.push(grid_border(widths.clone(), "├", "┼", "┤"))
+    out.push("\n")
+    let nrows = data.len()
+    for i in 0..nrows {
+        for line in expand_row(data[i].clone(), widths.clone()) {
+            out.push(physical_line(line, widths.clone(), right.clone()))
+            out.push("\n")
+        }
+        if i + 1 < nrows {
+            out.push(grid_border(widths.clone(), "├", "┼", "┤"))
+            out.push("\n")
+        }
+    }
+    out.push(grid_border(widths.clone(), "└", "┴", "┘"))
+    out.push("\n")
+    out
+}
+
+fn wrap_into(cell: str, width: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    for line in cell.split("\n") {
+        if width == 0 { out.push("".clone()); continue }
+        if vis_width(line) <= width { out.push(line.clone()); continue }
+        let words: Vec<str> = []
+        let pending_marker = false
+        for part in line.split(" ") {
+            if part.len == 0 { continue }
+            if pending_marker { words.push("- ${part}"); pending_marker = false }
+            else if part == "-" { pending_marker = true }
+            else { words.push(part.clone()) }
+        }
+        if words.len() <= 1 {
+            out.push(trunc_vis(line, width))
+            continue
+        }
+        let current = ""
+        for w in words {
+            let cand = if current.is_empty() { vis_width(w) } else { vis_width(current) + 1 + vis_width(w) }
+            if cand <= width {
+                if !current.is_empty() { current.push(" ") }
+                current.push(w)
+            } else {
+                if !current.is_empty() { out.push(current.clone()); current = "" }
+                if vis_width(w) > width { current = trunc_vis(w, width) } else { current = w.clone() }
+            }
+        }
+        if !current.is_empty() { out.push(current) }
+    }
+    if out.is_empty() { out.push("".clone()) }
+    out
+}
+
+fn expand_row(cells: Vec<str>, widths: Vec<u64>) -> Vec<Vec<str>> {
+    let wrapped: Vec<Vec<str>> = []
+    for i in 0..cells.len() {
+        let w = if widths[i] > 2 { widths[i] - 2 } else { 1 }
+        wrapped.push(wrap_into(cells[i].clone(), w))
+    }
+    let height: u64 = 1
+    for c in wrapped.clone() { if c.len() > height { height = c.len() } }
+    let out: Vec<Vec<str>> = []
+    let li: u64 = 0
+    while li < height {
+        let line: Vec<str> = []
+        for c in wrapped.clone() {
+            if li < c.len() { line.push(c[li].clone()) } else { line.push("".clone()) }
+        }
+        out.push(line)
+        li += 1
+    }
+    out
+}
+
+fn physical_line(cells: Vec<str>, widths: Vec<u64>, right_align: Vec<bool>) -> str {
+    let out = "│"
+    for i in 0..cells.len() {
+        let t = trunc_vis(cells[i].clone(), widths[i] - 2)
+        let pad = (widths[i] - 2) - vis_width(t)
+        out.push(" ")
+        if right_align[i] {
+            for _ in 0..pad { out.push(" ") }
+            out.push(t)
+        } else {
+            out.push(t)
+            for _ in 0..pad { out.push(" ") }
+        }
+        out.push(" │")
+    }
+    out
+}
+
+fn count_lines(s: str) -> u64 {
+    let n: u64 = 1
+    for _ in s.split("\n") { n += 1 }
+    n
 }
