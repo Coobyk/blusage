@@ -489,6 +489,58 @@ fn banner_block(title: str, subtitle: str) -> str {
     out
 }
 
+fn req_width(widths: Vec<u64>) -> u64 {
+    let s: u64 = 0
+    for w in widths { s += w }
+    s + widths.len() + 1
+}
+
+fn grid_widths(headers: Vec<str>, rows: Vec<Vec<str>>, right: Vec<bool>) -> Vec<u64> {
+    let cols = headers.len()
+    let model_col: i64 = -1
+    for i in 0..cols { if headers[i] == "Models" { model_col = i.to_i64() } }
+    let content: Vec<u64> = []
+    for i in 0..cols { content.push(max_line_width(headers[i])) }
+    for r in rows.clone() {
+        for i in 0..r.len() {
+            let w = max_line_width(r[i])
+            if i < content.len() && w > content[i] { content[i] = w }
+        }
+    }
+    if model_col >= 0 {
+        let mi = model_col.to_u64()
+        if content[mi] > 25 { content[mi] = 25 }
+    }
+    let widths: Vec<u64> = []
+    for i in 0..cols {
+        let w = content[i]
+        let v = if model_col >= 0 && i == model_col.to_u64() {
+            std.num.max<u64>(15, std.num.min<u64>(w + 2, 27))
+        } else if right[i] {
+            std.num.max<u64>(w + 3, 11)
+        } else if i == 1 {
+            std.num.max<u64>(w + 2, 15)
+        } else {
+            std.num.max<u64>(w + 2, 10)
+        }
+        widths.push(v)
+    }
+    let terminal: u64 = 120
+    if req_width(widths.clone()) <= terminal { return widths }
+    // shrink widest non-right content columns until it fits
+    let out = widths.clone()
+    while req_width(out.clone()) > terminal {
+        let pick: i64 = -1
+        let pick_w: u64 = 0
+        for i in 0..cols {
+            if !right[i] && out[i] > 10 && out[i] > pick_w { pick = i.to_i64(); pick_w = out[i] }
+        }
+        if pick < 0 { break }
+        out[pick.to_u64()] -= 1
+    }
+    out
+}
+
 fn grid_border(widths: Vec<u64>, left: str, mid: str, right: str) -> str {
     let out = left.clone()
     for i in 0..widths.len() {
@@ -547,10 +599,12 @@ pub fn merged_table(rows: Vec<Row>, kind: ReportKind, ctx: ReportCtx, detected: 
 
     let data: Vec<Vec<str>> = []
     for r in rows {
-        let all_models = if r.agent_breakdowns.is_empty() { format_models_multiline(r.models_used) } else { "" }
+        let is_all = !r.agent_breakdowns.is_empty()
+        let all_models = if is_all { "" } else { format_models_multiline(r.models_used) }
+        let agent_cell = if is_all { "All".clone() } else { agent_display(r.agent ?? "all") }
         data.push([
             wrap_period(r.period),
-            "All".clone(),
+            agent_cell,
             all_models,
             commas(r.input_tokens), commas(r.output_tokens), commas(r.cache_creation_tokens),
             commas(r.cache_read_tokens), commas(r.total_tokens), money(r.total_cost),
@@ -572,7 +626,7 @@ pub fn merged_table(rows: Vec<Row>, kind: ReportKind, ctx: ReportCtx, detected: 
         commas(t.cache_read_tokens), commas(t.total_tokens), money(t.total_cost),
     ])
 
-    let widths: Vec<u64> = [10, 14, 13, 12, 11, 11, 14, 14, 11]
+    let widths: Vec<u64> = if kind is .Session { [10, 12, 14, 12, 11, 12, 14, 14, 11] } else { [10, 14, 13, 12, 11, 11, 14, 14, 11] }
     out.push(grid_border(widths.clone(), "┌", "┬", "┐"))
     out.push("\n")
     for line in expand_row(headers, widths.clone()) {
