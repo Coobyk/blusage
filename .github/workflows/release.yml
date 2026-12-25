@@ -79,6 +79,8 @@ jobs:
           if (Test-Path $llvm) {
             Add-Content -Path $env:GITHUB_PATH -Value $llvm
           }
+      - name: Fetch packages
+        run: blood pkg fetch
       - name: Stamp version
         shell: bash
         run: |
