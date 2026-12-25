@@ -348,6 +348,98 @@ priv fn read_cell_where(db: SqlDb, page: [u8], cell: u64, mask: u64, raw_mask: u
     .Some(decode_record_mask_raw(out.view_of(), mask, raw_mask))
 }
 
+/// Returns the raw payload of a matching row (local view copied / overflow assembled).
+priv fn read_payload_where(db: SqlDb, page: [u8], cell: u64, pred_col: u64, pred_val: str) -> Option<Vec<u8>> needs { std.sys.Fs } {
+    let (total, after_total) = varint(page, cell)
+    let (_rowid, start) = varint(page, after_total)
+    if total <= max_local(db) {
+        if start + total > page.len() { return .None }
+        let payload = page[start..start + total]
+        if !payload_col_equals(payload, pred_col, pred_val) { return .None }
+        return .Some(copy_bytes(payload, 0, total))
+    }
+    let local_max = max_local(db)
+    let surplus = min_local(db) + ((total - min_local(db)) % (db.usable - 4))
+    let local = if surplus <= local_max { surplus } else { min_local(db) }
+    if start + local + 4 > page.len() { return .None }
+    let local_slice = page[start..start + local]
+    match column_span(local_slice, pred_col) {
+        .Some(span) => {
+            if span.0 + span.1 <= local_slice.len() {
+                if !payload_col_equals(local_slice, pred_col, pred_val) { return .None }
+            }
+        }
+        .None => return .None
+    }
+    let out = Vec.zeroed_u8(total)
+    out.copy_from_slice(0, page, start, local)
+    let cur = fill_overflow(db, mut out, local, u32_be(page, start + local).to_u64(), total)
+    if cur != total { return .None }
+    .Some(out)
+}
+
+/// Walks the table B-tree and hands matching rows' raw payload bytes to `f`.
+pub fn SqlDb.scan_where_payload(db: SqlDb, root: u64, pred_col: u64, pred_val: str, f: (view [u8]) -> ()) needs { std.sys.Fs } {
+    let stack: Vec<u64> = []
+    stack.push(root)
+    let win: Vec<u8> = []
+    let win_pg: u64 = 0
+    let win_n: u64 = 0
+    while stack.len() > 0 {
+        let pg = try { stack.pop()? } catch { _ => break }
+        if pg == 0 { continue }
+        let page = if db.wal_index.is_empty() && db.page_size > 0 {
+            if !(win_n > 0 && pg >= win_pg && pg < win_pg + win_n) {
+                let off = (pg - 1) * db.page_size
+                let total = db.file_len / db.page_size
+                let left = if total > pg - 1 { total - (pg - 1) } else { 1 }
+                let n = std.num.min<u64>(32, left)
+                let got = read_file_at(db.fd, off, n * db.page_size)
+                win = got
+                win_pg = pg
+                win_n = n
+            }
+            let b = Vec.zeroed_u8(db.page_size)
+            let rel = (pg - win_pg) * db.page_size
+            if rel + db.page_size <= win.len() {
+                b.copy_from_slice(0, win.view_of(), rel, db.page_size)
+            }
+            b
+        } else {
+            page_data(db, pg)
+        }
+        let hdr: u64 = if pg == 1 { 100 } else { 0 }
+        if hdr + 8 > page.len() { continue }
+        let ptype = page[hdr]
+        let ncell = u16_be(page.view_of(), hdr + 3).to_u64()
+        if ptype == 0x0d {
+            let pts = hdr + 8
+            for i in 0..ncell {
+                let ptr = u16_be(page.view_of(), pts + i * 2).to_u64()
+                if ptr >= page.len() { continue }
+                match read_payload_where(db, page.view_of(), ptr, pred_col, pred_val) {
+                    .Some(payload) => f(payload.view_of()),
+                    .None => ()
+                }
+            }
+        } else if ptype == 0x05 {
+            let pts = hdr + 12
+            let children: Vec<u64> = []
+            for i in 0..ncell {
+                let ptr = u16_be(page.view_of(), pts + i * 2).to_u64()
+                if ptr >= page.len() { continue }
+                children.push(u32_be(page.view_of(), ptr).to_u64())
+            }
+            stack.push(u32_be(page.view_of(), hdr + 8).to_u64())
+            let i = children.len()
+            while i > 0 {
+                i -= 1
+                stack.push(children[i])
+            }
+        }
+    }
+}
+
 /// Walks the table B-tree rooted at `root`, calling `f` for each leaf row.
 pub fn SqlDb.scan_mask(db: SqlDb, root: u64, mask: u64, f: (move SqlRow) -> ()) needs { std.sys.Fs } {
     let stack: Vec<u64> = []

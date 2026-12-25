@@ -31,7 +31,7 @@ fn sections_of(opts: ReportOptions) -> Vec<ReportKind> {
 /// Build and print a period report.
 pub fn run_report(kind: ReportKind, opts: ReportOptions, agent: Option<str>) -> u8 needs { std.sys.Host } fails { std.sys.IoError } {
     let memo = memo_key("report")
-    if memo_get(memo) is .Some(cached) { return out(cached)? }
+    if memo_get(memo, 86_400_000) is .Some(cached) { return out(cached)? }
     let ctx = ReportCtx.from_options(opts.clone(), agent.clone())
     let pricing = Pricing.load(opts.offline && !opts.no_offline)
     let raw = load_selected(agent.clone(), opts.all)
@@ -79,7 +79,7 @@ pub fn run_report(kind: ReportKind, opts: ReportOptions, agent: Option<str>) -> 
 
 pub fn run_blocks(opts: ReportOptions, agent: Option<str>) -> u8 needs { std.sys.Host } fails { std.sys.IoError } {
     let memo = memo_key("blocks")
-    if memo_get(memo) is .Some(cached) { return out(cached)? }
+    if memo_get(memo, 60_000) is .Some(cached) { return out(cached)? }
     let ctx = ReportCtx.from_options(opts.clone(), agent.clone())
     let pricing = Pricing.load(opts.offline && !opts.no_offline)
     let scope: Option<str> = if agent is .Some(_) { agent.clone() } else if opts.all { .None } else { .Some("claude") }

@@ -65,13 +65,13 @@ pub fn memo_key(tag: str) -> u64 needs { std.sys.Fs, std.sys.Env } {
     n
 }
 
-pub fn memo_get(key: u64) -> Option<str> needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
+pub fn memo_get(key: u64, max_age_ms: i64) -> Option<str> needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
     let path = std.path.join(memo_dir(), "${key}.txt")
     let text = try { std.sys.Fs.read_text(path)? } catch { _ => return .None }
     let nl = try { text.find("\n")? } catch { _ => return .None }
     let ts = try { std.num.parse_i64(text[0..nl])? } catch { _ => return .None }
     let age = now_ms() - ts
-    if age < 0 || age > 60_000 { return .None }
+    if age < 0 || age > max_age_ms { return .None }
     .Some(text[nl + 1..text.len()].clone())
 }
 

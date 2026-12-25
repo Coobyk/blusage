@@ -122,6 +122,89 @@ fn opencode_model_provider_parts(model_cur: Option<std.json.Cursor>, model_id: O
     (model, provider)
 }
 
+priv fn payload_col(payload: [u8], col: Option<u64>) -> [u8] from { payload } {
+    match col {
+        .Some(c) => match column_span(payload, c) {
+            .Some(span) => {
+                if span.0 + span.1 <= payload.len() { payload[span.0..span.0 + span.1] } else { payload[0..0] }
+            }
+            .None => payload[0..0]
+        }
+        .None => payload[0..0]
+    }
+}
+
+priv fn payload_text(payload: [u8], col: Option<u64>) -> str {
+    let b = payload_col(payload, col)
+    try { std.text.from_utf8_slice(b)? } catch { _ => "" }
+}
+
+priv fn payload_i64(payload: [u8], col: Option<u64>) -> i64 {
+    let b = payload_col(payload, col)
+    if b.len() == 0 { return 0 }
+    if b.len() == 1 || b.len() == 2 || b.len() == 3 || b.len() == 4 || b.len() == 6 || b.len() == 8 {
+        return int_be(b, 0, b.len())
+    }
+    0
+}
+
+/// Same as opencode_take, but decoding directly from the raw record payload.
+fn opencode_take_payload(payload: [u8], c_id: Option<u64>, c_session: Option<u64>, c_data: Option<u64>, c_created: Option<u64>, mut out: Vec<UsageEntry>) {
+    let data = payload_col(payload, c_data)
+    if data.len() == 0 { return }
+    let cur = std.json.Cursor.new(data)
+    let has_tokens = false
+    let tokens = Tokens {}
+    let model = ""
+    let provider = ""
+    let created: i64 = 0
+    let has_time = false
+    let cost_val: Option<f64> = .None
+    let walker = cur
+    let field = try { walker.next_field()? } catch { _ => .None }
+    while field is .Some(f) {
+        if f.key_eq("tokens") {
+            has_tokens = true
+            let cache = jc_child(f.value, "cache")
+            tokens = Tokens {
+                input: jc_u64(f.value, "input"),
+                output: jc_u64(f.value, "output"),
+                reasoning: jc_u64(f.value, "reasoning"),
+                cache_read: match cache { .Some(c) => jc_u64(c, "read"), .None => 0 },
+                cache_creation: match cache { .Some(c) => jc_u64(c, "write"), .None => 0 },
+            }
+            fold_total(mut tokens, jc_u64(f.value, "total"))
+        } else if f.key_eq("model") {
+            let (m, p) = opencode_model_provider_parts(.Some(f.value), .None, .None)
+            if m.len > 0 { model = m }
+            if p.len > 0 { provider = p }
+        } else if f.key_eq("time") {
+            has_time = true
+            created = jc_i64(f.value, "created")
+        } else if f.key_eq("cost") {
+            cost_val = try { .Some(f.value.as_f64()?) } catch { _ => .None }
+        } else if f.key_eq("modelID") {
+            if model.len == 0 { model = try { f.value.as_str()? } catch { _ => "" } }
+        } else if f.key_eq("providerID") {
+            if provider.len == 0 { provider = try { f.value.as_str()? } catch { _ => "" } }
+        }
+        field = try { walker.next_field()? } catch { _ => .None }
+    }
+    if !has_tokens { return }
+    if model.len == 0 || provider.len == 0 { return }
+    if tokens.is_zero() { return }
+    let ts = if has_time { created } else { payload_i64(payload, c_created) }
+    out.push(UsageEntry {
+        agent: "opencode",
+        timestamp_ms: std.num.max<i64>(ts, 0),
+        session_id: payload_text(payload, c_session),
+        model, provider, tokens,
+        cost_usd: cost_val,
+        dedup_key: payload_text(payload, c_id),
+        total_override: .None, is_fallback: false, project: "opencode",
+    })
+}
+
 fn opencode_take(row: SqlRow, c_id: Option<u64>, c_session: Option<u64>, c_data: Option<u64>, c_created: Option<u64>, mut out: Vec<UsageEntry>) {
     let .Some(di) = c_data else { return }
     let .Some(raw) = row.blob_view(di) else { return }
@@ -197,8 +280,8 @@ pub fn opencode_entries() -> Vec<UsageEntry> needs { std.sys.Fs, std.sys.Env, st
         if c_created is .Some(i) { mask |= 1u64 << i }
         let raw_mask: u64 = match c_data { .Some(i) => 1u64 << i, .None => 0 }
         if c_type is .Some(ti) {
-            db.scan_where(t.root, mask, raw_mask, ti, "assistant", { move row =>
-                opencode_take(row, c_id, c_session, c_data, c_created, mut out)
+            db.scan_where_payload(t.root, ti, "assistant", { payload =>
+                opencode_take_payload(payload, c_id, c_session, c_data, c_created, mut out)
             })
         } else {
             db.scan_mask(t.root, mask, { move row =>
