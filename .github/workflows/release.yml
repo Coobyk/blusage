@@ -53,12 +53,30 @@ jobs:
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
-      - name: Install Blood
-        shell: bash
+      - name: Set up Blood
+        if: matrix.os != 'windows-latest'
+        uses: anomalyco/blood/.github/actions/setup-blood@v0.0.22
+      - name: Set up Blood on Windows
+        if: matrix.os == 'windows-latest'
+        shell: pwsh
         run: |
-          curl -fsSLO https://github.com/anomalyco/blood/raw/HEAD/tools/install/install.sh
-          sh install.sh
-          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+          $ErrorActionPreference = "Stop"
+          $zip = Join-Path $env:RUNNER_TEMP "blood-win.zip"
+          $dir = Join-Path $env:RUNNER_TEMP "blood-win"
+          Invoke-WebRequest -Uri "https://github.com/anomalyco/blood/releases/download/v0.0.22/blood-0.0.22-windows-x86_64.zip" -OutFile $zip -UseBasicParsing
+          Expand-Archive -Path $zip -DestinationPath $dir -Force
+          Add-Content -Path $env:GITHUB_PATH -Value (Join-Path $dir "bin")
+      - name: Ensure LLVM on Windows
+        if: matrix.os == 'windows-latest'
+        shell: pwsh
+        run: |
+          $llvm = "C:\Program Files\LLVM\bin"
+          if (-not (Test-Path (Join-Path $llvm "clang.exe"))) {
+            choco install llvm --no-progress -y
+          }
+          if (Test-Path $llvm) {
+            Add-Content -Path $env:GITHUB_PATH -Value $llvm
+          }
       - name: Stamp version
         shell: bash
         run: |
