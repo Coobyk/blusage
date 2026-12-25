@@ -253,7 +253,8 @@ fn codex_fallback_model(model: str, timestamp: str) -> Option<str> {
 fn codex_session_id(sessions: str, path: str) -> str {
     if path.len > sessions.len && path.starts_with(sessions) {
         let rel = path[sessions.len + 1..path.len].clone()
-        return stem(rel)
+        if rel.ends_with(".jsonl") { return rel[0..rel.len - 6].clone() }
+        return rel
     }
     stem(path)
 }

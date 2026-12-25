@@ -252,6 +252,7 @@ pub fn simple_table(headers: Vec<str>, rows: Vec<Vec<str>>, right: Vec<bool>) ->
 
 pub fn report_table(rows: Vec<Row>, kind: ReportKind, ctx: ReportCtx, detected: Vec<str>) -> str {
     if ctx.merged { return merged_table(rows, kind, ctx, detected) }
+    return focused_table(rows, kind, ctx, agent_display(ctx.agent))
     let headers: Vec<str> = ["Date", "Input", "Output", "Cache Create", "Cache Read", "Total Tokens"]
     if !ctx.no_cost { headers.push("Cost") }
     let data: Vec<Vec<str>> = []
@@ -728,4 +729,114 @@ fn count_lines(s: str) -> u64 {
     let n: u64 = 1
     for _ in s.split("\n") { n += 1 }
     n
+}
+
+fn title_box(line: str) -> str {
+    let cw: u64 = std.num.max<u64>(vis_width(line), 40) + 2
+    let out: str = ""
+    out.push("\n")
+    let top = "╭"
+    for _ in 0..cw + 2 { top.push("─") }
+    top.push("╮")
+    out.push(top)
+    out.push("\n")
+    let blank = "│"
+    for _ in 0..cw + 2 { blank.push(" ") }
+    blank.push("│")
+    out.push(blank)
+    out.push("\n")
+    let pad = cw - vis_width(line)
+    let left = pad / 2
+    let right = pad - left
+    let row = "│ "
+    for _ in 0..left { row.push(" ") }
+    row.push(line)
+    for _ in 0..right { row.push(" ") }
+    row.push(" │")
+    out.push(row)
+    out.push("\n")
+    out.push(blank)
+    out.push("\n")
+    let bot = "╰"
+    for _ in 0..cw + 2 { bot.push("─") }
+    bot.push("╯")
+    out.push(bot)
+    out.push("\n")
+    out
+}
+
+pub fn focused_table(rows: Vec<Row>, kind: ReportKind, ctx: ReportCtx, agent_name: str) -> str {
+    let is_codex = ctx.agent == "codex"
+    let title = if is_codex {
+        "Codex Token Usage Report - ${ReportKind.label(kind)}"
+    } else {
+        "${agent_name} Token Usage Report"
+    }
+    let out = title_box(title)
+    out.push("\n")
+
+    let first_col = match kind {
+        .Daily => "Date"
+        .Weekly => "Week"
+        .Monthly => "Month"
+        _ => "Session"
+    }
+    let headers: Vec<str> = if is_codex {
+        [first_col, "Models", "Input", "Output", "Reasoning", "Cache Create", "Cache Read", "Total Tokens", "Cost (USD)"]
+    } else {
+        [first_col, "Models", "Input", "Output", "Cache Create", "Cache Read", "Total Tokens", "Cost (USD)"]
+    }
+    let right: Vec<bool> = if is_codex {
+        [false, false, true, true, true, true, true, true, true]
+    } else {
+        [false, false, true, true, true, true, true, true]
+    }
+
+    let data: Vec<Vec<str>> = []
+    for r in rows.clone() {
+        let models = format_models_multiline(r.models_used)
+        let row: Vec<str> = if is_codex {
+            [wrap_period(r.period), models, commas(r.input_tokens), commas(r.output_tokens), commas(r.reasoning_tokens),
+             commas(r.cache_creation_tokens), commas(r.cache_read_tokens), commas(r.total_tokens), money(r.total_cost)]
+        } else {
+            [wrap_period(r.period), models, commas(r.input_tokens), commas(r.output_tokens),
+             commas(r.cache_creation_tokens), commas(r.cache_read_tokens), commas(r.total_tokens), money(r.total_cost)]
+        }
+        data.push(row)
+    }
+    let t = totals_of(rows.clone())
+    let reasoning_total: u64 = 0
+    for r in rows.clone() { reasoning_total += r.reasoning_tokens }
+    let total_row: Vec<str> = if is_codex {
+        ["Total".clone(), "".clone(), commas(t.input_tokens), commas(t.output_tokens), commas(reasoning_total),
+         commas(t.cache_creation_tokens), commas(t.cache_read_tokens), commas(t.total_tokens), money(t.total_cost)]
+    } else {
+        ["Total".clone(), "".clone(), commas(t.input_tokens), commas(t.output_tokens),
+         commas(t.cache_creation_tokens), commas(t.cache_read_tokens), commas(t.total_tokens), money(t.total_cost)]
+    }
+    data.push(total_row)
+
+    let widths: Vec<u64> = if is_codex { [10, 15, 11, 11, 12, 13, 13, 13, 12] } else { grid_widths(headers.clone(), data.clone(), right.clone()) }
+    out.push(grid_border(widths.clone(), "┌", "┬", "┐"))
+    out.push("\n")
+    for line in expand_row(headers, widths.clone()) {
+        out.push(physical_line(line, widths.clone(), right.clone()))
+        out.push("\n")
+    }
+    out.push(grid_border(widths.clone(), "├", "┼", "┤"))
+    out.push("\n")
+    let nrows = data.len()
+    for i in 0..nrows {
+        for line in expand_row(data[i].clone(), widths.clone()) {
+            out.push(physical_line(line, widths.clone(), right.clone()))
+            out.push("\n")
+        }
+        if i + 1 < nrows {
+            out.push(grid_border(widths.clone(), "├", "┼", "┤"))
+            out.push("\n")
+        }
+    }
+    out.push(grid_border(widths.clone(), "└", "┴", "┘"))
+    out.push("\n")
+    out
 }
